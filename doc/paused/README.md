@@ -62,6 +62,10 @@ of work, in order.
 
 ### 1. Evaluator memory: growth found, fix written, not gated — `nix-src/working-set/`
 
+Superseded by `doc/records.md`: nothing is held between requests, warm state
+lives on disk. The findings below are why; the `working-set` patch is not to
+be landed.
+
 A reachability census (`nix-src/census/`, debug only: after each request it
 collects garbage and walks the heap from each group of roots, counting what
 each group keeps alive) showed where the memory goes, per request, across 8
