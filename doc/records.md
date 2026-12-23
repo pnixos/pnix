@@ -33,6 +33,24 @@ And none of today's speed is given up:
 Peak RAM of plain Nix for these is 0.8–4 GiB per command; measure it on the
 same commits (step 0) before comparing.
 
+### Until then
+
+An evaluator stays for a minute after its last answer, five before, and never
+leaves in the middle of an evaluation, which it did when that took longer than it
+may be idle. Leaving with each answer (`idleExit = 0`) keeps rule 3 today, and
+costs what the records are to save. A server's NixOS configuration, evaluated for
+one changed setting on a busy laptop, 2026-12-23:
+
+| | time |
+|---|---|
+| the evaluator stayed | 1.4, 2.5, 2.0 s |
+| it left with each answer | 29, 12, 16 s |
+| plain Nix | 9 s |
+
+An unchanged evaluation takes 0.24 s instead of 0.17 s when it left, since
+answers are on disk. So a build machine, whose evaluations are far apart and
+whose memory others need, sets 0, and a machine somebody works on does not.
+
 ## Why `main` breaks the rule
 
 `pnix-evald` is a resident process. Answers already live on disk

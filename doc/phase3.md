@@ -155,8 +155,8 @@ services.pnix-evald = {
 ```
 
 Each listens on `/run/pnix-evald/<user>.sock`, which pnix's `nix` tries
-before starting its own; it exits after `idleExit` seconds without a request
-and is limited to `memoryMax`. An instance must get its callers' Nix settings,
+before starting its own; it exits `idleExit` seconds after its last answer (60;
+with 0 it exits with each answer) and is limited to `memoryMax`. An instance must get its callers' Nix settings,
 as the example does for a runner that reads tokens through
 `NIX_USER_CONF_FILES`.
 

@@ -41,8 +41,8 @@ in
     };
     idleExit = mkOption {
       type = types.ints.unsigned;
-      default = 120;
-      description = "Seconds without requests after which an evaluator exits; systemd starts it again on the next request. Answers are kept on disk, so a fresh evaluator still reuses them.";
+      default = 60;
+      description = "Seconds after its last answer at which an evaluator exits, 0 to exit with each answer. While it stays, an evaluation after an edit reuses what is unchanged; when it is gone, the memory is free and that evaluation starts cold. systemd starts it again on the next request. Answers are kept on disk, so a fresh evaluator still reuses them.";
     };
     maxResidentMiB = mkOption {
       type = types.nullOr types.ints.positive;

@@ -11,7 +11,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::ExitCode;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use client::{request, socket_path};
@@ -30,7 +30,12 @@ The evaluator keeps one evaluation state alive, so values shared with
 set) are evaluated once and reused by later evaluations.
 ";
 
-const IDLE_EXIT: Duration = Duration::from_secs(5 * 60);
+/// How long an evaluator stays after its last answer: long enough for the next
+/// command of somebody at work, who would wait for a cold evaluation, and no
+/// longer, since what it holds is memory that others need.
+const IDLE_EXIT: Duration = Duration::from_secs(60);
+const IDLE_CHECK: Duration = Duration::from_secs(5);
+static BUSY: AtomicBool = AtomicBool::new(false);
 static LAST_ACTIVITY: AtomicU64 = AtomicU64::new(0);
 
 fn now_secs() -> u64 {
@@ -707,10 +712,18 @@ fn serve(socket: &Path) -> Result<(), String> {
     let limit = resident_limit();
     LAST_ACTIVITY.store(now_secs(), Ordering::SeqCst);
     let watched = socket.to_owned();
+    // With zero it leaves after its first answer, which it still has to be asked for.
+    let patience = if idle_exit.is_zero() {
+        IDLE_EXIT.as_secs()
+    } else {
+        idle_exit.as_secs()
+    };
     std::thread::spawn(move || {
         loop {
-            std::thread::sleep(Duration::from_secs(60));
-            if now_secs().saturating_sub(LAST_ACTIVITY.load(Ordering::SeqCst)) > idle_exit.as_secs()
+            std::thread::sleep(IDLE_CHECK);
+            // An evaluation may take longer than an evaluator may be idle.
+            if !BUSY.load(Ordering::SeqCst)
+                && now_secs().saturating_sub(LAST_ACTIVITY.load(Ordering::SeqCst)) >= patience
             {
                 if owns_socket {
                     let _ = std::fs::remove_file(&watched);
@@ -721,7 +734,7 @@ fn serve(socket: &Path) -> Result<(), String> {
     });
     eprintln!("pnix-evald: listening on {}", socket.display());
     for stream in listener.incoming() {
-        LAST_ACTIVITY.store(now_secs(), Ordering::SeqCst);
+        BUSY.store(true, Ordering::SeqCst);
         let keep_going = match stream {
             Ok(stream) => handle(&mut ev, &stamp, stream).unwrap_or_else(|e| {
                 eprintln!("pnix-evald: {e}");
@@ -732,8 +745,7 @@ fn serve(socket: &Path) -> Result<(), String> {
                 true
             }
         };
-        LAST_ACTIVITY.store(now_secs(), Ordering::SeqCst);
-        if !keep_going {
+        if !keep_going || idle_exit.is_zero() {
             break;
         }
         if resident_bytes().is_some_and(|bytes| bytes > limit) {
@@ -751,6 +763,8 @@ fn serve(socket: &Path) -> Result<(), String> {
                 resident_bytes().unwrap_or(0) >> 20
             );
         }
+        LAST_ACTIVITY.store(now_secs(), Ordering::SeqCst);
+        BUSY.store(false, Ordering::SeqCst);
     }
     if owns_socket {
         let _ = std::fs::remove_file(socket);
