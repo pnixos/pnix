@@ -1,5 +1,6 @@
 mod bench;
 mod fixture;
+mod history;
 mod oracle;
 mod run;
 mod stats;
@@ -18,6 +19,9 @@ commands:
   oracle   evaluate nixpkgs and NixOS with the reference and candidate Nix
            and compare every .drv
   bench    time the benchmark suite with the reference and candidate Nix
+  history  edit small flakes at random and compare every answer of the
+           candidate's resident evaluator with a fresh evaluation by the
+           reference
 
 common options:
   --nixpkgs PATH      nixpkgs source tree            (env PNIX_HARNESS_NIXPKGS)
@@ -42,6 +46,11 @@ bench options:
   --nixpkgs-url URL   locked tarball URL of the nixpkgs tree (env PNIX_HARNESS_NIXPKGS_URL)
   --nixpkgs-narhash H its narHash (env PNIX_HARNESS_NIXPKGS_NARHASH)
   --list              print the benchmarks and exit
+
+history options:
+  --steps N           edits, each followed by up to five questions (default: 2000)
+  --seed N            the seed; the same one gives the same history (default: 1)
+  --jobs N            independent histories at once (default: 4)
 ";
 
 const COMMON: [&str; 4] = ["nixpkgs", "reference", "candidate", "out"];
@@ -53,15 +62,24 @@ pub struct Common {
     pub out: PathBuf,
 }
 
+fn pick(flags: &Flags, flag: &str, env: &str) -> Result<PathBuf, String> {
+    flags
+        .get(flag)
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os(env).map(PathBuf::from))
+        .ok_or_else(|| format!("--{flag} or {env} is required"))
+}
+
+fn out_dir(flags: &Flags) -> Result<PathBuf, String> {
+    let out = PathBuf::from(flags.get("out").unwrap_or("pnix-harness-out"));
+    let error = |e: std::io::Error| format!("{}: {e}", out.display());
+    fs::create_dir_all(&out).map_err(error)?;
+    out.canonicalize().map_err(error)
+}
+
 impl Common {
     fn from_flags(flags: &Flags) -> Result<Self, String> {
-        let pick = |flag: &str, env: &str| -> Result<PathBuf, String> {
-            flags
-                .get(flag)
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os(env).map(PathBuf::from))
-                .ok_or_else(|| format!("--{flag} or {env} is required"))
-        };
+        let pick = |flag: &str, env: &str| pick(flags, flag, env);
         let nixpkgs = pick("nixpkgs", "PNIX_HARNESS_NIXPKGS")?;
         if !nixpkgs.join("ci/eval/chunk.nix").is_file() {
             return Err(format!(
@@ -69,15 +87,11 @@ impl Common {
                 nixpkgs.display()
             ));
         }
-        let out = PathBuf::from(flags.get("out").unwrap_or("pnix-harness-out"));
-        fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
         Ok(Self {
             nixpkgs,
             reference: Nix::new("reference", pick("reference", "PNIX_HARNESS_REFERENCE")?)?,
             candidate: Nix::new("candidate", pick("candidate", "PNIX_HARNESS_CANDIDATE")?)?,
-            out: out
-                .canonicalize()
-                .map_err(|e| format!("{}: {e}", out.display()))?,
+            out: out_dir(flags)?,
         })
     }
 
@@ -224,6 +238,23 @@ fn dispatch(args: &[String]) -> Result<bool, String> {
                         .zip(flags.value_or_env("nixpkgs-narhash", "PNIX_HARNESS_NIXPKGS_NARHASH")),
                 },
             )
+        }
+        "history" => {
+            let flags = Flags::parse(rest, &["steps", "seed", "jobs"], &[])?;
+            history::run(&history::Options {
+                steps: flags.number("steps")?.unwrap_or(2000),
+                seed: flags.number("seed")?.unwrap_or(1) as u64,
+                jobs: flags.number("jobs")?.unwrap_or(4),
+                out: out_dir(&flags)?,
+                reference: Nix::new(
+                    "reference",
+                    pick(&flags, "reference", "PNIX_HARNESS_REFERENCE")?,
+                )?,
+                candidate: Nix::new(
+                    "candidate",
+                    pick(&flags, "candidate", "PNIX_HARNESS_CANDIDATE")?,
+                )?,
+            })
         }
         "help" | "--help" | "-h" => {
             print!("{USAGE}");

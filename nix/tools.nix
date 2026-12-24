@@ -45,15 +45,28 @@ let
 
   harnessCommand =
     command:
+    let
+      # It compares pnix with its resident evaluator and the same Nix without
+      # one; the others compare the Nix in it with upstream's.
+      history = command == "history";
+    in
     pkgs.runCommand "pnix-${command}" { nativeBuildInputs = [ pkgs.makeBinaryWrapper ]; } ''
       makeBinaryWrapper ${lib.getExe pnix-harness} $out/bin/pnix-${command} \
         --add-flags ${command} \
         --set-default PNIX_HARNESS_NIXPKGS ${nixpkgs} \
         --set-default PNIX_HARNESS_NIXPKGS_URL ${lockedNixpkgs.url} \
         --set-default PNIX_HARNESS_NIXPKGS_NARHASH ${lockedNixpkgs.narHash} \
-        --set-default PNIX_HARNESS_REFERENCE ${pkgs.nixVersions.latest}/bin \
-        --set-default PNIX_HARNESS_CANDIDATE ${nix.nix-cli}/bin \
-        --prefix PATH : ${lib.makeBinPath [ pkgs.git ]}
+        --set-default PNIX_HARNESS_REFERENCE ${
+          if history then nix.nix-cli else pkgs.nixVersions.latest
+        }/bin \
+        --set-default PNIX_HARNESS_CANDIDATE ${if history then pnix else nix.nix-cli}/bin \
+        --prefix PATH : ${
+          lib.makeBinPath [
+            pkgs.git
+            pkgs.gnutar
+            pkgs.gzip
+          ]
+        }
     '';
 
   cachePush = pkgs.writeShellApplication {
@@ -134,6 +147,7 @@ in
   apps = {
     oracle = app "oracle" "Check that pnix produces the same .drv files as upstream Nix across nixpkgs and NixOS";
     bench = app "bench" "Time pnix against upstream Nix on the benchmark suite";
+    history = app "history" "Edit small flakes at random and check that the resident evaluator answers as a fresh evaluation does";
     edit-oracle = {
       type = "app";
       program = lib.getExe editOracle;

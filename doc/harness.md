@@ -1,16 +1,17 @@
 # pnix-harness
 
-Two checks that every pnix change has to pass, run with a reference Nix
+Checks that every pnix change has to pass, run with a reference Nix
 (default: nixpkgs' `nixVersions.latest`) and a candidate Nix (default: this
 repository's `nix-cli`) side by side.
 
 ```
 nix run .#oracle            compare every .drv
+nix run .#history           compare the resident evaluator's answers over random edits
 nix run .#bench             time the benchmark suite
 nix run .#bench -- --list   list the benchmarks
 ```
 
-Both accept `--nixpkgs`, `--reference`, `--candidate` (a Nix `bin`
+All accept `--nixpkgs`, `--reference`, `--candidate` (a Nix `bin`
 directory) and `--out` (default `pnix-harness-out/`). `--help` lists the
 rest.
 
@@ -39,6 +40,29 @@ The report goes to `oracle-report.json`, with mismatches, attributes present
 on one side only, evaluation failures, and CPU time and peak memory per
 implementation. The exit status is 0 only if everything compared is identical
 and nothing failed.
+
+## history
+
+The resident evaluator keeps answers and reuses them, and must never give
+one that a fresh evaluation would not. `history` builds a small flake that
+reads its source in every way there is (files, directories, filtered copies,
+its own path and parts of it, metadata, positions, inputs that are local,
+relative, overridden or follow others) in four checkouts: two worktrees, a
+clone and a plain directory. At each step it edits one, commits, copies one
+over another, moves an input or stops the evaluator, then asks up to five
+questions, most of them asked before, through `nix eval`, `nix path-info`
+and `nix run`. Every answer is compared with the same Nix without an
+evaluator. Contents come from small sets, so that the same content comes back
+in another checkout or later: that is where answers went wrong.
+
+An evaluator of another version, which answers everything wrongly, listens
+where one did before sockets were named by version; no command may ask it.
+
+`--steps` (2000), `--seed` (1) and `--jobs` (4): the same seed gives the
+same history. It prints how the evaluator answered (`evaluated`, `kept` for
+the same revision, `reused` from another one, `passed` to the command), so a
+run in which nothing was reused is not mistaken for a proof. It exits with 0
+only if no answer differed.
 
 ## bench
 
