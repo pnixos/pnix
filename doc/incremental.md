@@ -1,5 +1,10 @@
 # Incremental evaluation: values on disk, dependencies per value
 
+> History. Nothing here about sets per value, regions or values across
+> revisions is in the code any more: they were removed on 2026-12-24, with
+> `PNIX_KEEP_VALUES`, after wrong answers. What replaced them is under "Found
+> later: old builds for new sources".
+
 ## Where it stands
 
 The resident evaluator keeps finished answers (a `drvPath`, a store path) on
@@ -450,10 +455,18 @@ taken across revisions. The store on disk checks the first by itself, when it
 writes and when it reads. A reused answer is not written as the exact answer
 of the new revision.
 
+Nor may an answer depend on what an earlier request was allowed. A fresh
+evaluation may read the store paths it made or fetched, and no others; an
+evaluator that stays has those of earlier requests too, since shared values
+lead to them. A path that is only named, by a string without context, a
+literal, `..` or a link, is looked up among those of this request
+(`EvalState::pnixNamed`). When only an earlier one is known to have been
+allowed it, the evaluator does not answer, and the command evaluates itself.
+
 The price is grain. An answer depends on files, not on the regions of their
-expressions, so a comment in a file that was read evaluates again. Regions
-and sets per value remain for `PNIX_KEEP_VALUES=1` only, whose answers are not
-kept.
+expressions, so a comment in a file that was read evaluates again. Regions,
+sets per value and values across revisions (`PNIX_KEEP_VALUES=1`) are gone:
+nothing used the first two but the third, and that had a known wrong answer.
 
 What it costs, `nix path-info --derivation` of a NixOS host of a multi-host
 flake (medians of three edits, cold of four; nix-darwin laptop, loaded):

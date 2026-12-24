@@ -141,11 +141,7 @@ impl Evaluator {
             ))?;
             ev.state = ev.nonnull(nix_eval_state_build(ctx, builder))?;
             ev.check(nix_eval_state_pnix_record_reads(ctx, ev.state))?;
-            /* Values taken from another revision are not recorded, so no
-            answer computed with them is kept. */
-            if !nix_pnix_keep_values() {
-                ev.kept = store::Store::new(&client::settings_fingerprint());
-            }
+            ev.kept = store::Store::new(&client::settings_fingerprint());
             Ok(ev)
         }
     }

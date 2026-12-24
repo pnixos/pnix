@@ -103,7 +103,7 @@ symlink target (patch `reuse-unchanged-answers.patch`; plain Nix never turns
 recording on). Two other uses are recorded because they reveal a source without
 reading it: its whole store path reaching a derivation or `builtins.toFile`
 (devirtualization), and its metadata (`rev`, `lastModified`, `narHash`, ...),
-which `call-flake.nix` passes through `builtins.__pnixMeta`.
+which `call-flake.nix` passes through `builtins.pnixMeta`.
 
 After building an answer for `nix build` or `nix develop`, the evaluator keeps
 it with that record. For a later revision it compares the lock file's shape and
@@ -123,9 +123,6 @@ On a flake of three NixOS hosts, building one host's system after a commit
 | changes this host's settings | 3.6 s | evaluated |
 | changes a comment in this host's files | 1.8 s | evaluated |
 | dirty edit to another host's file | 0.48 s | reused |
-
-`PNIX_EVALD_DEPS_DIR=DIR` makes the evaluator write each record it keeps to
-DIR, to see what an answer depends on.
 
 The front end now sends every installable of a command in one request. The
 evaluator locks the flake once and forces their `drvPath`s together on the

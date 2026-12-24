@@ -73,8 +73,6 @@ questions=(
   "$config.system.build.toplevel.drvPath"
 )
 
-# As it is used: answers kept and reused. PNIX_KEEP_VALUES=1 in the
-# environment checks values kept across revisions instead.
 export XDG_RUNTIME_DIR=$work/run PNIX_EVALD_CACHE=$work/run/cache
 same=0 different=0
 for i in $(seq 1 "$edits"); do

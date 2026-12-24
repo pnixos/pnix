@@ -14,19 +14,10 @@ let
     ./patches/prefetch-substituter-info.patch
     ./patches/pnix-identity-primop.patch
     ./patches/parallel-eval-by-default.patch
-    ./patches/reuse-unchanged-answers.patch
     ./patches/infinite-recursion-like-upstream.patch
-    ./patches/dependencies-per-value.patch
-    ./patches/dependencies-below-the-file.patch
     ./patches/keep-dev-environment.patch
-    ./patches/values-across-revisions.patch
-    ./patches/one-code-path.patch
-    ./patches/copies-of-local-files.patch
-    ./patches/creation-context.patch
-    ./patches/large-sets-are-unions.patch
-    ./patches/regions-for-the-locked-flake.patch
-    ./patches/dependencies-per-input.patch
     ./patches/record-the-whole-request.patch
+    ./patches/one-code-path.patch
   ];
 
   withoutSentry = old: {

@@ -139,7 +139,6 @@ unsafe extern "C" {
         callback: nix_get_string_callback,
         user_data: *mut c_void,
     ) -> nix_err;
-    pub fn nix_pnix_keep_values() -> bool;
     pub fn nix_pnix_serve(
         context: *mut nix_c_context,
         state: *mut EvalState,

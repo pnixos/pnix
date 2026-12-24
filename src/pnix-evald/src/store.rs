@@ -17,8 +17,8 @@ use std::time::{Duration, SystemTime};
 /// checks every node of the lock file (v3). Answers of v4 were reused across
 /// revisions while their dependencies said less than they were computed from,
 /// and written as the exact answer for the new revision too. v5 kept none to
-/// reuse, and v6 says with an answer everything its request read.
-const FORMAT: &str = "v6";
+/// reuse, and v7 says with an answer everything its request read.
+const FORMAT: &str = "v7";
 const REUSABLE_PER_KEY: usize = 4;
 const EXACT_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 

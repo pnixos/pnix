@@ -36,6 +36,7 @@ binary cache stays usable.
 nix build .#pnix                pnix's Nix (bin/nix through the evaluator)
 nix build .#nix                  pnix's Nix without the evaluator
 nix run .#oracle                 compare .drv files against upstream Nix
+nix run .#history                compare the evaluator's answers over random edits with fresh ones
 nix run .#bench                  benchmark against upstream Nix
 nix run .#cache-push -- DIR      sign pnix's packages into a static binary cache
 nix flake check                  build, test, lint and format checks

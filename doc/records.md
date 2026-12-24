@@ -54,16 +54,15 @@ whose memory others need, sets 0, and a machine somebody works on does not.
 ## Why `main` breaks the rule
 
 `pnix-evald` is a resident process. Answers already live on disk
-(`src/pnix-evald/src/store.rs`, format `v4`: an answer with the dependency
-set it was computed from), and an unchanged evaluation is a file read; that
+(`src/pnix-evald/src/store.rs`: an answer with everything its request
+read), and an unchanged evaluation is a file read; that
 part needs no memory. What is held in memory, and why:
 
 | held between requests | made by | what it buys | grows? |
 |---|---|---|---|
 | shared values: flake inputs (`flake-input:` keys) and package sets (`nixpkgs:` keys) | `builtins.pnixShare` (`pnix-share-primop.patch`, `share-unchanged-flake-inputs.patch`, `nix/share-pkgs.nix`) | after an edit, nixpkgs is not evaluated again (1.7 → 0.8 s on a small NixOS system) | yes: every pin bump adds the input's new revision and its package set under a new key; 654 MiB → 1,523 MiB over 8 commits |
-| values of files in the store | Nix's `fileEvalCache`, kept for immutable store paths by `pnixResetChangingFiles` (`values-across-revisions.patch`) | every NixOS module of nixpkgs is not imported again (1.0 → 0.63 s after a settings edit) | with new store paths |
+| values of files in the store | Nix's `fileEvalCache`, kept for immutable store paths by `pnixResetChangingFiles` (`record-the-whole-request.patch`) | every NixOS module of nixpkgs is not imported again (1.0 → 0.63 s after a settings edit) | with new store paths |
 | parsed expressions | `EvalState`'s expression arena | no reparsing | yes, never freed |
-| kept values and names (`PNIX_KEEP_VALUES=1`, off) | `values-across-revisions.patch`, `creation-context.patch` | settings edit 1.3 s instead of 3.2 s on nix-darwin | yes, by gigabytes |
 | freed memory the collector does not return | Boehm GC | nothing | yes |
 
 The evaluator exits when it stays above a quarter of RAM (2–4 GiB,

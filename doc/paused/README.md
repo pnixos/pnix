@@ -33,7 +33,8 @@ Gates passed: Linux checks, edit oracle with pin bumps of two tarball inputs
 (96 answers identical), `.drv` oracle (9,480 packages and 3 systems
 identical), replay of 40 commits with values not taken (40 identical).
 
-Values across revisions stay opt-in (`PNIX_KEEP_VALUES=1`); see below.
+Values across revisions were opt-in (`PNIX_KEEP_VALUES=1`) and were removed on
+2026-12-24, with everything that served them (`doc/incremental.md`).
 
 ## Measured state
 

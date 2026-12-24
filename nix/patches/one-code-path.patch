@@ -7,35 +7,178 @@ the settings that change evaluation) to pnix's resident evaluator, which
 builds the same InstallableFlake and answers with the same code
 (nix_pnix_serve); anything not answered is evaluated in the command as
 usual. toApp moves from the nix command into libcmd so the evaluator can
-call it. The outputs of a flake are named for values across revisions in
-callFlake itself.
+call it.
 
-diff --git a/src/nix/app.cc b/src/libcmd/app.cc
-diff --git a/src/nix/app.cc b/src/libcmd/app.cc
-similarity index 96%
-rename from src/nix/app.cc
-rename to src/libcmd/app.cc
-index 4a8ca81..62ddc35 100644
---- a/src/nix/app.cc
+A command takes answers only from the evaluator it was built with. The part
+in the C API is in record-the-whole-request.patch.
+
+diff --git a/src/libcmd/app.cc b/src/libcmd/app.cc
+new file mode 100644
+index 0000000..62ddc35
+--- /dev/null
 +++ b/src/libcmd/app.cc
-@@ -1,4 +1,6 @@
- #include "nix/cmd/installables.hh"
+@@ -0,0 +1,161 @@
++#include "nix/cmd/installables.hh"
 +#include "nix/cmd/installable-flake.hh"
 +#include "nix/cmd/pnix.hh"
- #include "nix/cmd/installable-derived-path.hh"
- #include "nix/cmd/installable-value.hh"
- #include "nix/store/store-api.hh"
-@@ -53,6 +55,10 @@ resolveString(Store & store, const std::string & toResolve, const std::vector<Bu
- 
- UnresolvedApp InstallableValue::toApp(EvalState & state)
- {
++#include "nix/cmd/installable-derived-path.hh"
++#include "nix/cmd/installable-value.hh"
++#include "nix/store/store-api.hh"
++#include "nix/expr/eval-inline.hh"
++#include "nix/expr/eval-cache.hh"
++#include "nix/store/names.hh"
++#include "nix/cmd/command.hh"
++#include "nix/store/derivations.hh"
++#include "nix/store/downstream-placeholder.hh"
++
++namespace nix {
++
++/**
++ * Return the rewrites that are needed to resolve a string whose context is
++ * included in `dependencies`.
++ */
++StringPairs resolveRewrites(Store & store, const std::vector<BuiltPathWithResult> & dependencies)
++{
++    StringPairs res;
++    if (!experimentalFeatureSettings.isEnabled(Xp::CaDerivations)) {
++        return res;
++    }
++    for (auto & dep : dependencies) {
++        auto drvDep = std::get_if<BuiltPathBuilt>(&dep.path);
++        if (!drvDep) {
++            continue;
++        }
++
++        for (const auto & [outputName, outputPath] : drvDep->outputs) {
++            res.emplace(
++                DownstreamPlaceholder::fromSingleDerivedPathBuilt(
++                    SingleDerivedPath::Built{
++                        .drvPath = make_ref<SingleDerivedPath>(drvDep->drvPath->discardOutputPath()),
++                        .output = outputName,
++                    })
++                    .render(),
++                store.printStorePath(outputPath));
++        }
++    }
++    return res;
++}
++
++/**
++ * Resolve the given string assuming the given context.
++ */
++std::string
++resolveString(Store & store, const std::string & toResolve, const std::vector<BuiltPathWithResult> & dependencies)
++{
++    auto rewrites = resolveRewrites(store, dependencies);
++    return rewriteStrings(toResolve, rewrites);
++}
++
++UnresolvedApp InstallableValue::toApp(EvalState & state)
++{
 +    if (auto flake = dynamic_cast<InstallableFlake *>(this))
 +        if (auto app = pnix::app(*flake))
 +            return std::move(*app);
 +
-     auto cursor = getCursor(state);
-     auto attrPath = cursor->getAttrPath();
- 
++    auto cursor = getCursor(state);
++    auto attrPath = cursor->getAttrPath();
++
++    auto type = cursor->getAttr("type")->getString();
++
++    std::string expectedType =
++        !attrPath.empty() && (state.symbols[attrPath[0]] == "apps" || state.symbols[attrPath[0]] == "defaultApp")
++            ? "app"
++            : "derivation";
++    if (type != expectedType)
++        throw Error("attribute '%s' should have type '%s'", cursor->getAttrPathStr(), expectedType);
++
++    if (type == "app") {
++        auto [program, context] = cursor->getAttr("program")->getStringWithContext();
++
++        std::vector<DerivedPath> context2;
++        for (auto & c : context) {
++            context2.emplace_back(
++                std::visit(
++                    overloaded{
++                        [&](const NixStringContextElem::DrvDeep & d) -> DerivedPath {
++                            state.waitForPath(d.drvPath);
++                            /* We want all outputs of the drv */
++                            return DerivedPath::Built{
++                                .drvPath = makeConstantStorePathRef(d.drvPath),
++                                .outputs = OutputsSpec::All{},
++                            };
++                        },
++                        [&](const NixStringContextElem::Built & b) -> DerivedPath {
++                            state.waitForPath(*b.drvPath);
++                            return DerivedPath::Built{
++                                .drvPath = b.drvPath,
++                                .outputs = OutputsSpec::Names{b.output},
++                            };
++                        },
++                        [&](const NixStringContextElem::Opaque & o) -> DerivedPath {
++                            return DerivedPath::Opaque{
++                                .path = state.devirtualize(o.path),
++                            };
++                        },
++                        [&](const NixStringContextElem::Path & p) -> DerivedPath {
++                            throw Error("'program' attribute of an 'app' output cannot have no context");
++                        },
++                    },
++                    c.raw));
++        }
++
++        return UnresolvedApp{App{
++            .context = std::move(context2),
++            .program = state.devirtualize(program, context),
++        }};
++    }
++
++    else if (type == "derivation") {
++        auto drvPath = cursor->forceDerivation();
++        auto outPath = cursor->getAttr(state.s.outPath)->getString();
++        auto outputName = cursor->getAttr(state.s.outputName)->getString();
++        auto name = cursor->getAttr(state.s.name)->getString();
++        auto aPname = cursor->maybeGetAttr("pname");
++        auto aMeta = cursor->maybeGetAttr(state.s.meta);
++        auto aMainProgram = aMeta ? aMeta->maybeGetAttr("mainProgram") : nullptr;
++        auto mainProgram = aMainProgram ? aMainProgram->getString() : aPname ? aPname->getString() : DrvName(name).name;
++        auto program = outPath + "/bin/" + mainProgram;
++        return UnresolvedApp{App{
++            .context = {DerivedPath::Built{
++                .drvPath = makeConstantStorePathRef(drvPath),
++                .outputs = OutputsSpec::Names{outputName},
++            }},
++            .program = program,
++        }};
++    }
++
++    else
++        throw Error("attribute '%s' has unsupported type '%s'", cursor->getAttrPathStr(), type);
++}
++
++std::vector<BuiltPathWithResult> UnresolvedApp::build(ref<Store> evalStore, ref<Store> store)
++{
++    Installables installableContext;
++
++    for (auto & ctxElt : unresolved.context)
++        installableContext.push_back(make_ref<InstallableDerivedPath>(store, DerivedPath{ctxElt}));
++
++    return Installable::build(evalStore, store, Realise::Outputs, installableContext);
++}
++
++// FIXME: move to libcmd
++App UnresolvedApp::resolve(ref<Store> evalStore, ref<Store> store)
++{
++    auto res = unresolved;
++
++    auto builtContext = build(evalStore, store);
++    res.program = resolveString(*store, unresolved.program.string(), builtContext);
++    if (!store->isInStore(res.program.string()))
++        throw Error("app program '%s' is not in the Nix store", res.program.string());
++
++    return res;
++}
++
++} // namespace nix
 diff --git a/src/libcmd/include/nix/cmd/meson.build b/src/libcmd/include/nix/cmd/meson.build
 index 6dea1ea..7d9a743 100644
 --- a/src/libcmd/include/nix/cmd/meson.build
@@ -50,10 +193,10 @@ index 6dea1ea..7d9a743 100644
    'unix-socket-server.hh',
 diff --git a/src/libcmd/include/nix/cmd/pnix.hh b/src/libcmd/include/nix/cmd/pnix.hh
 new file mode 100644
-index 0000000..83cdff2
+index 0000000..223b992
 --- /dev/null
 +++ b/src/libcmd/include/nix/cmd/pnix.hh
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,58 @@
 +#pragma once
 +///@file
 +/**
@@ -93,8 +236,15 @@ index 0000000..83cdff2
 +/** The input overrides of lock flags, as the evaluator takes them. */
 +nlohmann::json describe(const flake::LockFlags & lockFlags);
 +
-+/** Answer a request (the evaluator's side). */
-+std::string serve(ref<EvalState> state, const std::string & request);
++/**
++ * Answer a request (the evaluator's side), for the flake whose source is at
++ * `root`. An answer has the installable's value as `ok`, the store paths it
++ * needs as `requires`, and `lockedRefPlaceholder` for the locked reference
++ * of the flake, which is another one for each revision an answer holds for.
++ */
++std::string serve(ref<EvalState> state, const std::string & request, const StorePath & root);
++
++constexpr std::string_view lockedRefPlaceholder = "@pnix-locked-ref@";
 +
 +/** What the evaluator says an installable evaluates to, or nothing. */
 +std::optional<DerivedPathsWithInfo> derivedPaths(InstallableFlake & installable);
@@ -149,10 +299,10 @@ index 15567ae..f342882 100644
  )
 diff --git a/src/libcmd/pnix-client.cc b/src/libcmd/pnix-client.cc
 new file mode 100644
-index 0000000..d8ab5b9
+index 0000000..6d5f8d7
 --- /dev/null
 +++ b/src/libcmd/pnix-client.cc
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,361 @@
 +#include "nix/cmd/pnix.hh"
 +#include "nix/cmd/installable-flake.hh"
 +#include "nix/expr/eval.hh"
@@ -188,6 +338,17 @@ index 0000000..d8ab5b9
 +
 +namespace {
 +
++/**
++ * Which evaluator this command takes answers from: the one it was built
++ * with, by the hash in its store path. After an update an older one may
++ * still be running, with mistakes that were mended since.
++ */
++std::string evaldVersion()
++{
++    auto name = std::filesystem::path(evaldServer).parent_path().parent_path().filename().string();
++    return name.substr(0, name.find('-'));
++}
++
 +/** The socket of the evaluator a service runs for this user, if any. */
 +std::string serviceSocket()
 +{
@@ -196,10 +357,10 @@ index 0000000..d8ab5b9
 +    return "/run/pnix-evald/" + name + ".sock";
 +}
 +
-+/** Where an evaluator this user starts itself listens. */
++/** Where an evaluator this user starts itself listens, by its version. */
 +std::string ownSocket()
 +{
-+    auto name = "pnix-evald-" + std::to_string(getuid()) + ".sock";
++    auto name = "pnix-evald-" + std::to_string(getuid()) + "-" + evaldVersion().substr(0, 8) + ".sock";
 +    std::vector<std::string> dirs;
 +    if (auto d = getEnv("XDG_RUNTIME_DIR"))
 +        dirs.push_back(*d);
@@ -240,8 +401,6 @@ index 0000000..d8ab5b9
 +
 +int connectOrStart()
 +{
-+    if (auto fd = connectTo(serviceSocket()); fd >= 0)
-+        return fd;
 +    auto socket = ownSocket();
 +    if (auto fd = connectTo(socket); fd >= 0)
 +        return fd;
@@ -279,6 +438,12 @@ index 0000000..d8ab5b9
 +/** One request to this user's evaluator, started if it is not running. */
 +std::string exchange(const std::string & line)
 +{
++    if (AutoCloseFD fd = connectTo(serviceSocket())) {
++        writeFull(fd.get(), line);
++        /* A service of another version refuses. */
++        if (auto reply = drainFD(fd.get()); !reply.starts_with("err\t"))
++            return reply;
++    }
 +    int fd = connectOrStart();
 +    if (fd < 0)
 +        throw Error("no resident evaluator");
@@ -362,7 +527,7 @@ index 0000000..d8ab5b9
 +        /* The evaluator locks the flake from these fields, the same way
 +           as for its other requests, then answers the JSON request. */
 +        auto & overrides = request.at("overrides");
-+        auto line = "installable\t" + cwd + "\t" + request.at("flake").get<std::string>() + "\t"
++        auto line = "ask\t" + evaldVersion() + "\t" + cwd + "\t" + request.at("flake").get<std::string>() + "\t"
 +                    + std::to_string(overrides.size());
 +        for (auto & [path, ref] : overrides.items())
 +            line += "\t" + path + "\t" + ref.get<std::string>();
@@ -501,10 +666,10 @@ index 0000000..d8ab5b9
 +} // namespace nix::pnix
 diff --git a/src/libcmd/pnix-serve.cc b/src/libcmd/pnix-serve.cc
 new file mode 100644
-index 0000000..0fc59bc
+index 0000000..fd6fae1
 --- /dev/null
 +++ b/src/libcmd/pnix-serve.cc
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,221 @@
 +#include "nix/cmd/pnix.hh"
 +#include "nix/cmd/installable-flake.hh"
 +#include "nix/cmd/installable-value.hh"
@@ -516,6 +681,7 @@ index 0000000..0fc59bc
 +#include "nix/flake/lockfile.hh"
 +#include "nix/store/store-api.hh"
 +#include "nix/util/config-global.hh"
++#include "nix/util/finally.hh"
 +
 +#include <nlohmann/json.hpp>
 +
@@ -597,7 +763,7 @@ index 0000000..0fc59bc
 +
 +} // namespace
 +
-+std::string serve(ref<EvalState> state, const std::string & requestText)
++std::string serve(ref<EvalState> state, const std::string & requestText, const StorePath & root)
 +{
 +    auto request = nlohmann::json::parse(requestText);
 +    auto pass = [](std::string reason) { return nlohmann::json{{"pass", std::move(reason)}}.dump(); };
@@ -646,29 +812,51 @@ index 0000000..0fc59bc
 +    if (!installable->getLockedFlake()->flake.config.settings.empty())
 +        return pass("the flake sets nixConfig, which the caller applies");
 +
++    /* Everything so far went into the lock, which is compared by itself.
++       From here on, all that is read is recorded. */
++    if (state->store->toStorePath(installable->getLockedFlake()->flake.path.path.abs()).first != root)
++        return pass("the flake changed while it was asked about");
++    state->pnixBegin(root);
++    Finally end([&]() { state->pnixEnd(); });
++
 +    auto kind = request.at("kind").get<std::string>();
 +    auto & store = *state->store;
 +    nlohmann::json result;
++    StorePathSet required;
++    auto require = [&](const NixStringContext & context) {
++        for (auto & c : context)
++            std::visit(
++                overloaded{
++                    [&](const NixStringContextElem::DrvDeep & d) { required.insert(d.drvPath); },
++                    [&](const NixStringContextElem::Built & b) { required.insert(b.drvPath->getBaseStorePath()); },
++                    [&](const NixStringContextElem::Opaque & o) { required.insert(o.path); },
++                    [&](const NixStringContextElem::Path & p) { required.insert(p.storePath); },
++                },
++                c.raw);
++    };
 +
 +    if (kind == "paths") {
 +        result = nlohmann::json::array();
 +        for (auto & b : installable->toDerivedPaths()) {
 +            auto entry = nlohmann::json{{"path", b.path.to_string(store)}};
++            required.insert(b.path.getBaseStorePath());
 +            if (auto info = std::dynamic_pointer_cast<const ExtraPathInfoFlake>(b.info.get_ptr())) {
 +                if (info->value.priority)
 +                    entry["priority"] = *info->value.priority;
 +                entry["attrPath"] = info->value.attrPath;
 +                entry["outputs"] = info->value.extendedOutputsSpec.to_string();
 +                entry["originalRef"] = info->flake.originalRef.to_string();
-+                entry["lockedRef"] = info->flake.lockedRef.to_string();
++                entry["lockedRef"] = lockedRefPlaceholder;
 +            }
 +            result.push_back(std::move(entry));
 +        }
 +    } else if (kind == "app") {
 +        auto app = installable->toApp(*state);
 +        auto context = nlohmann::json::array();
-+        for (auto & c : app.unresolved.context)
++        for (auto & c : app.unresolved.context) {
 +            context.push_back(c.to_string(store));
++            required.insert(c.getBaseStorePath());
++        }
 +        result = nlohmann::json{{"program", app.unresolved.program.string()}, {"context", std::move(context)}};
 +    } else if (kind == "value") {
 +        auto [v, pos] = installable->toValue(*state);
@@ -678,6 +866,7 @@ index 0000000..0fc59bc
 +               for `nix eval --raw`: its context is kept with it. */
 +            NixStringContext context;
 +            copyContext(*v, context);
++            require(context);
 +            auto elems = nlohmann::json::array();
 +            for (auto & c : context)
 +                elems.push_back(c.to_string());
@@ -691,179 +880,178 @@ index 0000000..0fc59bc
 +    } else
 +        return pass("unknown kind of request");
 +
-+    return nlohmann::json{{"ok", std::move(result)}}.dump();
++    /* An answer that names the flake's own path holds only for that path. */
++    state->waitForAllPaths();
++    EvalState::pnixNoteMention(state->pnixMentionTargets(), result.dump());
++
++    auto requires_ = nlohmann::json::array();
++    for (auto & path : required)
++        requires_.push_back(store.printStorePath(path));
++    return nlohmann::json{{"ok", std::move(result)}, {"requires", std::move(requires_)}}.dump();
 +}
 +
 +} // namespace nix::pnix
-diff --git a/src/libexpr-c/nix_api_expr.cc b/src/libexpr-c/nix_api_expr.cc
-index c426fd5..96aca31 100644
---- a/src/libexpr-c/nix_api_expr.cc
-+++ b/src/libexpr-c/nix_api_expr.cc
-@@ -149,6 +149,11 @@ bool nix_pnix_deps_enabled()
-     return nix::pnixdeps::enabled;
- }
- 
-+bool nix_pnix_keep_values()
-+{
-+    return nix::pnixdeps::keepValues;
-+}
-+
- nix_err nix_value_force_deep(nix_c_context * context, EvalState * state, nix_value * value)
- {
-     if (context)
-diff --git a/src/libexpr-c/nix_api_expr.h b/src/libexpr-c/nix_api_expr.h
-index 05c912d..971f1c6 100644
---- a/src/libexpr-c/nix_api_expr.h
-+++ b/src/libexpr-c/nix_api_expr.h
-@@ -213,6 +213,9 @@ uint32_t nix_pnix_deps_unite(uint32_t a, uint32_t b);
- /** @brief Whether dependency sets are recorded. */
- bool nix_pnix_deps_enabled();
- 
-+/** @brief Whether kept values are taken across revisions (PNIX_KEEP_VALUES=1). */
-+bool nix_pnix_keep_values();
-+
- /**
-  * @brief Forces the deep evaluation of a Nix value.
-  *
-diff --git a/src/libflake-c/meson.build b/src/libflake-c/meson.build
-index b1067a5..9bdad1f 100644
---- a/src/libflake-c/meson.build
-+++ b/src/libflake-c/meson.build
-@@ -22,6 +22,7 @@ deps_private_maybe_subproject = [
-   dependency('nix-fetchers'),
-   dependency('nix-expr'),
-   dependency('nix-flake'),
-+  dependency('nix-cmd'),
- ]
- deps_public_maybe_subproject = [
-   dependency('nix-util-c'),
-diff --git a/src/libflake-c/nix_api_flake.cc b/src/libflake-c/nix_api_flake.cc
-index 2c9c452..b92af3b 100644
---- a/src/libflake-c/nix_api_flake.cc
-+++ b/src/libflake-c/nix_api_flake.cc
-@@ -9,6 +9,7 @@
- #include "nix_api_fetchers.h"
- 
- #include "nix/flake/flake.hh"
-+#include "nix/cmd/pnix.hh"
- #include "nix/expr/eval.hh"
- #include "nix/expr/pnix-deps.hh"
- #include "nix/expr/nixexpr.hh"
-@@ -273,28 +274,11 @@ nix_value * nix_locked_flake_get_output_attrs(
-         auto v = nix_alloc_value(context, evalState);
-         auto outer = nix::EvalState::evalContext.pnixDeps;
-         nix::EvalState::evalContext.pnixDeps = 0;
-+        if (nix::pnixdeps::keepValues)
-+            nix::pnixdeps::newRequest();
-         nix::flake::callFlake(evalState->state, *lockedFlake->lockedFlake, *v->value);
-         auto own = nix::EvalState::evalContext.pnixDeps;
-         nix::pnixdeps::attach(*v->value, own);
--        if (nix::pnixdeps::keepValues) {
--            nix::pnixdeps::newRequest();
--            /* Named by the checkout, not the revision, so that the
--               next revision finds the values kept for this one. */
--            /* Named by the checkout, not the revision, so that the next
--               revision finds the values kept for this one; and by the
--               inputs it is locked to, which events do not cover unless
--               they are local: values are not kept across a change to the
--               lock of another input. */
--            if (auto key = nix::EvalState::pnixInputKey(lockedFlake->lockedFlake->flake.lockedRef.input)) {
--                auto [structure, nodes] = pnixGraph(evalState->state.fetchSettings, *lockedFlake->lockedFlake);
--                auto locks = nlohmann::json::object();
--                for (auto & [nodeKey, node] : nodes)
--                    locks[nodeKey] = node.local ? nlohmann::json("local") : node.attrs;
--                nix::pnixdeps::nameSet(
--                    *v->value,
--                    nix::pnixdeps::rootFor(*key, *key + "\n" + structure.dump() + "\n" + locks.dump()));
--            }
+diff --git a/src/nix/app.cc b/src/nix/app.cc
+deleted file mode 100644
+index 4a8ca81..0000000
+--- a/src/nix/app.cc
++++ /dev/null
+@@ -1,155 +0,0 @@
+-#include "nix/cmd/installables.hh"
+-#include "nix/cmd/installable-derived-path.hh"
+-#include "nix/cmd/installable-value.hh"
+-#include "nix/store/store-api.hh"
+-#include "nix/expr/eval-inline.hh"
+-#include "nix/expr/eval-cache.hh"
+-#include "nix/store/names.hh"
+-#include "nix/cmd/command.hh"
+-#include "nix/store/derivations.hh"
+-#include "nix/store/downstream-placeholder.hh"
+-
+-namespace nix {
+-
+-/**
+- * Return the rewrites that are needed to resolve a string whose context is
+- * included in `dependencies`.
+- */
+-StringPairs resolveRewrites(Store & store, const std::vector<BuiltPathWithResult> & dependencies)
+-{
+-    StringPairs res;
+-    if (!experimentalFeatureSettings.isEnabled(Xp::CaDerivations)) {
+-        return res;
+-    }
+-    for (auto & dep : dependencies) {
+-        auto drvDep = std::get_if<BuiltPathBuilt>(&dep.path);
+-        if (!drvDep) {
+-            continue;
 -        }
-         nix::EvalState::evalContext.pnixDeps = nix::pnixdeps::unite(outer, own);
-         return v;
-     }
-@@ -426,6 +410,25 @@ nix_err nix_locked_flake_pnix_deps_of(
-     return pnixDeps(context, fetchSettings, evalState, lockedFlake, &only, callback, user_data);
- }
- 
-+nix_err nix_pnix_serve(
-+    nix_c_context * context,
-+    EvalState * evalState,
-+    const char * request,
-+    nix_get_string_callback callback,
-+    void * user_data)
-+{
-+    nix_clear_err(context);
-+    try {
-+        if (!evalState->ownedState)
-+            throw nix::Error("the evaluator's state is not owned by the C API");
-+        if (nix::pnixdeps::keepValues)
-+            nix::pnixdeps::newRequest();
-+        return call_nix_get_string_callback(
-+            nix::pnix::serve(nix::ref<nix::EvalState>(evalState->ownedState), request), callback, user_data);
-+    }
-+    NIXC_CATCH_ERRS
-+}
-+
- nix_err nix_locked_flake_pnix_deps_hold(
-     nix_c_context * context,
-     nix_fetchers_settings * fetchSettings,
-diff --git a/src/libflake-c/nix_api_flake.h b/src/libflake-c/nix_api_flake.h
-index a74a4c8..2ec771f 100644
---- a/src/libflake-c/nix_api_flake.h
-+++ b/src/libflake-c/nix_api_flake.h
-@@ -299,6 +299,19 @@ nix_err nix_locked_flake_pnix_deps_of(
-     nix_get_string_callback callback,
-     void * user_data);
- 
-+/**
-+ * @brief Answer a request of pnix's commands about an installable with
-+ * Nix's own code (InstallableFlake): the derivations it evaluates to, the
-+ * program it runs, or its value when that is plain data. The answer is a
-+ * JSON document with "ok" or "pass".
-+ */
-+nix_err nix_pnix_serve(
-+    nix_c_context * context,
-+    EvalState * evalState,
-+    const char * request,
-+    nix_get_string_callback callback,
-+    void * user_data);
-+
- /**
-  * @brief Whether everything an earlier result was computed from (as
-  * described by nix_locked_flake_pnix_deps) is the same in this locked flake.
-diff --git a/src/libflake/flake.cc b/src/libflake/flake.cc
-index ae65c0f..f4953dc 100644
---- a/src/libflake/flake.cc
-+++ b/src/libflake/flake.cc
-@@ -1043,6 +1043,29 @@ void callFlake(EvalState & state, const LockedFlake & lockedFlake, Value & vRes)
- 
-     Value * args[] = {vLocks, &vOverrides};
-     state.callFunction(**libFlakeState.vCallFlake, args, vRes, noPos);
-+
-+    /* A resident evaluator names the outputs, so that values it keeps for
-+       one revision are found in the next (pnix-deps.hh): by the checkout,
-+       not the revision, and by the locked versions of the inputs that are
-+       not local, which events do not cover: nothing is taken across a
-+       change to the lock of another input. A request can call more than
-+       one flake (such as the default schemas), so the names of a request
-+       are cleared where it starts (pnixdeps::newRequest), not here. */
-+    if (pnixdeps::keepValues) {
-+        if (auto key = EvalState::pnixInputKey(lockedFlake.flake.lockedRef.input)) {
-+            auto lock = nlohmann::json::parse(lockFileStr);
-+            for (auto & [_, node] : lock["nodes"].items())
-+                if (node.contains("locked"))
-+                    try {
-+                        auto input = fetchers::Input::fromAttrs(state.fetchSettings, fetchers::jsonToAttrs(node["locked"]));
-+                        if (EvalState::pnixInputKey(input))
-+                            node["locked"] = "local";
-+                    } catch (Error &) {
-+                    }
-+            state.forceAttrs(vRes, noPos, "while naming the outputs of a flake");
-+            pnixdeps::nameSet(vRes, pnixdeps::rootFor(*key, *key + "\n" + lock.dump()));
-+        }
-+    }
- }
- 
- std::optional<Fingerprint> LockedFlake::getFingerprint(Store & store, const fetchers::Settings & fetchSettings) const
+-
+-        for (const auto & [outputName, outputPath] : drvDep->outputs) {
+-            res.emplace(
+-                DownstreamPlaceholder::fromSingleDerivedPathBuilt(
+-                    SingleDerivedPath::Built{
+-                        .drvPath = make_ref<SingleDerivedPath>(drvDep->drvPath->discardOutputPath()),
+-                        .output = outputName,
+-                    })
+-                    .render(),
+-                store.printStorePath(outputPath));
+-        }
+-    }
+-    return res;
+-}
+-
+-/**
+- * Resolve the given string assuming the given context.
+- */
+-std::string
+-resolveString(Store & store, const std::string & toResolve, const std::vector<BuiltPathWithResult> & dependencies)
+-{
+-    auto rewrites = resolveRewrites(store, dependencies);
+-    return rewriteStrings(toResolve, rewrites);
+-}
+-
+-UnresolvedApp InstallableValue::toApp(EvalState & state)
+-{
+-    auto cursor = getCursor(state);
+-    auto attrPath = cursor->getAttrPath();
+-
+-    auto type = cursor->getAttr("type")->getString();
+-
+-    std::string expectedType =
+-        !attrPath.empty() && (state.symbols[attrPath[0]] == "apps" || state.symbols[attrPath[0]] == "defaultApp")
+-            ? "app"
+-            : "derivation";
+-    if (type != expectedType)
+-        throw Error("attribute '%s' should have type '%s'", cursor->getAttrPathStr(), expectedType);
+-
+-    if (type == "app") {
+-        auto [program, context] = cursor->getAttr("program")->getStringWithContext();
+-
+-        std::vector<DerivedPath> context2;
+-        for (auto & c : context) {
+-            context2.emplace_back(
+-                std::visit(
+-                    overloaded{
+-                        [&](const NixStringContextElem::DrvDeep & d) -> DerivedPath {
+-                            state.waitForPath(d.drvPath);
+-                            /* We want all outputs of the drv */
+-                            return DerivedPath::Built{
+-                                .drvPath = makeConstantStorePathRef(d.drvPath),
+-                                .outputs = OutputsSpec::All{},
+-                            };
+-                        },
+-                        [&](const NixStringContextElem::Built & b) -> DerivedPath {
+-                            state.waitForPath(*b.drvPath);
+-                            return DerivedPath::Built{
+-                                .drvPath = b.drvPath,
+-                                .outputs = OutputsSpec::Names{b.output},
+-                            };
+-                        },
+-                        [&](const NixStringContextElem::Opaque & o) -> DerivedPath {
+-                            return DerivedPath::Opaque{
+-                                .path = state.devirtualize(o.path),
+-                            };
+-                        },
+-                        [&](const NixStringContextElem::Path & p) -> DerivedPath {
+-                            throw Error("'program' attribute of an 'app' output cannot have no context");
+-                        },
+-                    },
+-                    c.raw));
+-        }
+-
+-        return UnresolvedApp{App{
+-            .context = std::move(context2),
+-            .program = state.devirtualize(program, context),
+-        }};
+-    }
+-
+-    else if (type == "derivation") {
+-        auto drvPath = cursor->forceDerivation();
+-        auto outPath = cursor->getAttr(state.s.outPath)->getString();
+-        auto outputName = cursor->getAttr(state.s.outputName)->getString();
+-        auto name = cursor->getAttr(state.s.name)->getString();
+-        auto aPname = cursor->maybeGetAttr("pname");
+-        auto aMeta = cursor->maybeGetAttr(state.s.meta);
+-        auto aMainProgram = aMeta ? aMeta->maybeGetAttr("mainProgram") : nullptr;
+-        auto mainProgram = aMainProgram ? aMainProgram->getString() : aPname ? aPname->getString() : DrvName(name).name;
+-        auto program = outPath + "/bin/" + mainProgram;
+-        return UnresolvedApp{App{
+-            .context = {DerivedPath::Built{
+-                .drvPath = makeConstantStorePathRef(drvPath),
+-                .outputs = OutputsSpec::Names{outputName},
+-            }},
+-            .program = program,
+-        }};
+-    }
+-
+-    else
+-        throw Error("attribute '%s' has unsupported type '%s'", cursor->getAttrPathStr(), type);
+-}
+-
+-std::vector<BuiltPathWithResult> UnresolvedApp::build(ref<Store> evalStore, ref<Store> store)
+-{
+-    Installables installableContext;
+-
+-    for (auto & ctxElt : unresolved.context)
+-        installableContext.push_back(make_ref<InstallableDerivedPath>(store, DerivedPath{ctxElt}));
+-
+-    return Installable::build(evalStore, store, Realise::Outputs, installableContext);
+-}
+-
+-// FIXME: move to libcmd
+-App UnresolvedApp::resolve(ref<Store> evalStore, ref<Store> store)
+-{
+-    auto res = unresolved;
+-
+-    auto builtContext = build(evalStore, store);
+-    res.program = resolveString(*store, unresolved.program.string(), builtContext);
+-    if (!store->isInStore(res.program.string()))
+-        throw Error("app program '%s' is not in the Nix store", res.program.string());
+-
+-    return res;
+-}
+-
+-} // namespace nix
 diff --git a/src/nix/eval.cc b/src/nix/eval.cc
 index 0cb9271..a5496bc 100644
 --- a/src/nix/eval.cc

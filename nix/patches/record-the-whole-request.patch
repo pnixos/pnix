@@ -1,245 +1,160 @@
 What an answer was computed from is recorded for its request as a whole.
 
-Until now every value carried a set of what it was computed from, and an
-answer's was that of the values it used. A value whose set was lost on some
-way, or named after another checkout with the same content (sources are
-mounted by content), made an answer say less than it was computed from, and
-an old build was given for a new source.
+A resident evaluator (pnix-evald) reuses an answer for a later revision of a
+local flake when nothing the answer was computed from changed. A request
+starts with nothing read from a local source remembered, no value and no
+parsed file (EvalState::pnixBegin), so everything the answer is computed from
+is read again and recorded in the source's log, for whichever value. What
+stays between requests is determined by a key: files of the store, and values
+shared under the keys of locked inputs, whose use is an event of the request.
+The use of the flake's metadata is recorded too.
 
-Now a request starts with nothing read from a local source remembered, no
-value and no parsed file (EvalState::pnixBegin), so everything the answer is
-computed from is read again and recorded in the source's log, for whichever
-value. What stays between requests is determined by a key: files of the
-store, and values shared under the keys of locked inputs, whose use is an
-event of the request. The flake's own store path is a hash of all of it that
-expressions can see; uses of it that need not leave it in the result count as
-a use of the whole tree (EvalState::pnixObserve), and a primop is taken to be
-one unless it is known not to be.
+The flake's own store path is a hash of all of it that expressions can see.
+Uses of it that need not leave it in the result count as a use of the whole
+tree (EvalState::pnixObserve), and a primop is taken to be one unless it is
+known not to be.
 
-A mount replaces an earlier one at the same path. It used to stay, so that a
-checkout with the content another one once had was read from that one's
-working tree, whatever was in it by then.
+A fresh evaluation may read only the store paths it made or fetched. An
+evaluator that stays has those of earlier requests too, and declines to
+answer when one is only named (EvalState::pnixNamed).
 
-The use of a flake's metadata (rev, lastModified, narHash) is recorded: it
-was looked for under names that `builtins` does not have, and never was.
+Sources whose reads are recorded are read from their copy in the store, not
+from a working tree that changes meanwhile, and copied without fetchToStore's
+caches, which read nothing. A mount replaces an earlier one at the same path.
 
-Also: sources whose reads are recorded are read from their copy in the store,
-not from a working tree that changes meanwhile; an answer says which store
-paths it needs; and a command takes answers only from the evaluator it was
-built with.
+Plain Nix never turns recording on, so nothing changes for it.
 
-diff --git a/src/libcmd/include/nix/cmd/pnix.hh b/src/libcmd/include/nix/cmd/pnix.hh
-index 83cdff2..223b992 100644
---- a/src/libcmd/include/nix/cmd/pnix.hh
-+++ b/src/libcmd/include/nix/cmd/pnix.hh
-@@ -37,8 +37,15 @@ nlohmann::json settings();
- /** The input overrides of lock flags, as the evaluator takes them. */
- nlohmann::json describe(const flake::LockFlags & lockFlags);
- 
--/** Answer a request (the evaluator's side). */
--std::string serve(ref<EvalState> state, const std::string & request);
-+/**
-+ * Answer a request (the evaluator's side), for the flake whose source is at
-+ * `root`. An answer has the installable's value as `ok`, the store paths it
-+ * needs as `requires`, and `lockedRefPlaceholder` for the locked reference
-+ * of the flake, which is another one for each revision an answer holds for.
-+ */
-+std::string serve(ref<EvalState> state, const std::string & request, const StorePath & root);
-+
-+constexpr std::string_view lockedRefPlaceholder = "@pnix-locked-ref@";
- 
- /** What the evaluator says an installable evaluates to, or nothing. */
- std::optional<DerivedPathsWithInfo> derivedPaths(InstallableFlake & installable);
-diff --git a/src/libcmd/pnix-client.cc b/src/libcmd/pnix-client.cc
-index d8ab5b9..6d5f8d7 100644
---- a/src/libcmd/pnix-client.cc
-+++ b/src/libcmd/pnix-client.cc
-@@ -33,6 +33,17 @@ std::string evaldServer;
- 
- namespace {
- 
-+/**
-+ * Which evaluator this command takes answers from: the one it was built
-+ * with, by the hash in its store path. After an update an older one may
-+ * still be running, with mistakes that were mended since.
-+ */
-+std::string evaldVersion()
-+{
-+    auto name = std::filesystem::path(evaldServer).parent_path().parent_path().filename().string();
-+    return name.substr(0, name.find('-'));
-+}
-+
- /** The socket of the evaluator a service runs for this user, if any. */
- std::string serviceSocket()
- {
-@@ -41,10 +52,10 @@ std::string serviceSocket()
-     return "/run/pnix-evald/" + name + ".sock";
- }
- 
--/** Where an evaluator this user starts itself listens. */
-+/** Where an evaluator this user starts itself listens, by its version. */
- std::string ownSocket()
- {
--    auto name = "pnix-evald-" + std::to_string(getuid()) + ".sock";
-+    auto name = "pnix-evald-" + std::to_string(getuid()) + "-" + evaldVersion().substr(0, 8) + ".sock";
-     std::vector<std::string> dirs;
-     if (auto d = getEnv("XDG_RUNTIME_DIR"))
-         dirs.push_back(*d);
-@@ -85,8 +96,6 @@ int connectTo(const std::string & path)
- 
- int connectOrStart()
- {
--    if (auto fd = connectTo(serviceSocket()); fd >= 0)
--        return fd;
-     auto socket = ownSocket();
-     if (auto fd = connectTo(socket); fd >= 0)
-         return fd;
-@@ -124,6 +133,12 @@ int connectOrStart()
- /** One request to this user's evaluator, started if it is not running. */
- std::string exchange(const std::string & line)
- {
-+    if (AutoCloseFD fd = connectTo(serviceSocket())) {
-+        writeFull(fd.get(), line);
-+        /* A service of another version refuses. */
-+        if (auto reply = drainFD(fd.get()); !reply.starts_with("err\t"))
-+            return reply;
-+    }
-     int fd = connectOrStart();
-     if (fd < 0)
-         throw Error("no resident evaluator");
-@@ -207,7 +222,7 @@ std::optional<nlohmann::json> ask(nlohmann::json request)
-         /* The evaluator locks the flake from these fields, the same way
-            as for its other requests, then answers the JSON request. */
-         auto & overrides = request.at("overrides");
--        auto line = "installable\t" + cwd + "\t" + request.at("flake").get<std::string>() + "\t"
-+        auto line = "ask\t" + evaldVersion() + "\t" + cwd + "\t" + request.at("flake").get<std::string>() + "\t"
-                     + std::to_string(overrides.size());
-         for (auto & [path, ref] : overrides.items())
-             line += "\t" + path + "\t" + ref.get<std::string>();
-diff --git a/src/libcmd/pnix-serve.cc b/src/libcmd/pnix-serve.cc
-index 0fc59bc..fd6fae1 100644
---- a/src/libcmd/pnix-serve.cc
-+++ b/src/libcmd/pnix-serve.cc
-@@ -9,6 +9,7 @@
- #include "nix/flake/lockfile.hh"
- #include "nix/store/store-api.hh"
- #include "nix/util/config-global.hh"
-+#include "nix/util/finally.hh"
- 
- #include <nlohmann/json.hpp>
- 
-@@ -90,7 +91,7 @@ bool plainData(EvalState & state, Value & v, size_t depth = 0)
- 
- } // namespace
- 
--std::string serve(ref<EvalState> state, const std::string & requestText)
-+std::string serve(ref<EvalState> state, const std::string & requestText, const StorePath & root)
- {
-     auto request = nlohmann::json::parse(requestText);
-     auto pass = [](std::string reason) { return nlohmann::json{{"pass", std::move(reason)}}.dump(); };
-@@ -139,29 +140,51 @@ std::string serve(ref<EvalState> state, const std::string & requestText)
-     if (!installable->getLockedFlake()->flake.config.settings.empty())
-         return pass("the flake sets nixConfig, which the caller applies");
- 
-+    /* Everything so far went into the lock, which is compared by itself.
-+       From here on, all that is read is recorded. */
-+    if (state->store->toStorePath(installable->getLockedFlake()->flake.path.path.abs()).first != root)
-+        return pass("the flake changed while it was asked about");
-+    state->pnixBegin(root);
-+    Finally end([&]() { state->pnixEnd(); });
-+
-     auto kind = request.at("kind").get<std::string>();
-     auto & store = *state->store;
-     nlohmann::json result;
-+    StorePathSet required;
-+    auto require = [&](const NixStringContext & context) {
-+        for (auto & c : context)
-+            std::visit(
-+                overloaded{
-+                    [&](const NixStringContextElem::DrvDeep & d) { required.insert(d.drvPath); },
-+                    [&](const NixStringContextElem::Built & b) { required.insert(b.drvPath->getBaseStorePath()); },
-+                    [&](const NixStringContextElem::Opaque & o) { required.insert(o.path); },
-+                    [&](const NixStringContextElem::Path & p) { required.insert(p.storePath); },
-+                },
-+                c.raw);
-+    };
- 
-     if (kind == "paths") {
-         result = nlohmann::json::array();
-         for (auto & b : installable->toDerivedPaths()) {
-             auto entry = nlohmann::json{{"path", b.path.to_string(store)}};
-+            required.insert(b.path.getBaseStorePath());
-             if (auto info = std::dynamic_pointer_cast<const ExtraPathInfoFlake>(b.info.get_ptr())) {
-                 if (info->value.priority)
-                     entry["priority"] = *info->value.priority;
-                 entry["attrPath"] = info->value.attrPath;
-                 entry["outputs"] = info->value.extendedOutputsSpec.to_string();
-                 entry["originalRef"] = info->flake.originalRef.to_string();
--                entry["lockedRef"] = info->flake.lockedRef.to_string();
-+                entry["lockedRef"] = lockedRefPlaceholder;
-             }
-             result.push_back(std::move(entry));
-         }
-     } else if (kind == "app") {
-         auto app = installable->toApp(*state);
-         auto context = nlohmann::json::array();
--        for (auto & c : app.unresolved.context)
-+        for (auto & c : app.unresolved.context) {
-             context.push_back(c.to_string(store));
-+            required.insert(c.getBaseStorePath());
-+        }
-         result = nlohmann::json{{"program", app.unresolved.program.string()}, {"context", std::move(context)}};
-     } else if (kind == "value") {
-         auto [v, pos] = installable->toValue(*state);
-@@ -171,6 +194,7 @@ std::string serve(ref<EvalState> state, const std::string & requestText)
-                for `nix eval --raw`: its context is kept with it. */
-             NixStringContext context;
-             copyContext(*v, context);
-+            require(context);
-             auto elems = nlohmann::json::array();
-             for (auto & c : context)
-                 elems.push_back(c.to_string());
-@@ -184,7 +208,14 @@ std::string serve(ref<EvalState> state, const std::string & requestText)
-     } else
-         return pass("unknown kind of request");
- 
--    return nlohmann::json{{"ok", std::move(result)}}.dump();
-+    /* An answer that names the flake's own path holds only for that path. */
-+    state->waitForAllPaths();
-+    EvalState::pnixNoteMention(state->pnixMentionTargets(), result.dump());
-+
-+    auto requires_ = nlohmann::json::array();
-+    for (auto & path : required)
-+        requires_.push_back(store.printStorePath(path));
-+    return nlohmann::json{{"ok", std::move(result)}, {"requires", std::move(requires_)}}.dump();
- }
- 
- } // namespace nix::pnix
 diff --git a/src/libexpr-c/nix_api_expr.cc b/src/libexpr-c/nix_api_expr.cc
-index ab00bf5..00b4f65 100644
+index d78c504..fbe80da 100644
 --- a/src/libexpr-c/nix_api_expr.cc
 +++ b/src/libexpr-c/nix_api_expr.cc
-@@ -131,9 +131,12 @@ nix_err nix_eval_state_pnix_record_reads(nix_c_context * context, EvalState * st
-         state->state.fetchSettings.pnixUncached = [st = &state->state](const nix::SourcePath & path) {
-             return st->pnixRecorded(path);
-         };
--        nix::pnixdeps::enabled = std::getenv("PNIX_DEPS") == nullptr || std::string(std::getenv("PNIX_DEPS")) != "0";
--        nix::pnixdeps::keepValues = nix::pnixdeps::enabled
--                                    && std::getenv("PNIX_KEEP_VALUES") && std::string(std::getenv("PNIX_KEEP_VALUES")) == "1";
-+        /* Sets per value are only for keeping values across revisions. What
-+           an answer depends on is recorded for the request as a whole
-+           (EvalState::pnixBegin). */
-+        auto keep = std::getenv("PNIX_KEEP_VALUES");
-+        nix::pnixdeps::keepValues = keep && std::string(keep) == "1";
-+        nix::pnixdeps::enabled = nix::pnixdeps::keepValues;
-     }
+@@ -3,6 +3,7 @@
+ #include <string>
+ 
+ #include "nix/expr/eval.hh"
++#include "nix/expr/parallel-eval.hh"
+ #include "nix/expr/eval-gc.hh"
+ #include "nix/store/globals.hh"
+ #include "nix/expr/eval-settings.hh"
+@@ -97,6 +98,42 @@ nix_err nix_value_force(nix_c_context * context, EvalState * state, nix_value *
      NIXC_CATCH_ERRS
  }
+ 
++nix_err nix_values_force_parallel(nix_c_context * context, EvalState * state, nix_value ** values, size_t n)
++{
++    if (context)
++        context->last_err_code = NIX_OK;
++    try {
++        auto & st = state->state;
++        if (!st.executor->enabled || n < 2) {
++            for (size_t i = 0; i < n; ++i)
++                st.forceValue(*values[i]->value, nix::noPos);
++        } else {
++            nix::FutureVector futures(*st.executor);
++            for (size_t i = 0; i < n; ++i)
++                futures.spawn(1, [&st, v(values[i]->value)]() { st.forceValue(*v, nix::noPos); });
++            futures.finishAll();
++        }
++        st.waitForAllPaths();
++    }
++    NIXC_CATCH_ERRS
++}
++
++nix_err nix_eval_state_pnix_record_reads(nix_c_context * context, EvalState * state)
++{
++    if (context)
++        context->last_err_code = NIX_OK;
++    try {
++        state->state.pnixReads->enabled = true;
++        /* Copying a recorded file from a cache would read nothing, so the
++           answer would not depend on it, and the cached copy can be of an
++           earlier revision. */
++        state->state.fetchSettings.pnixUncached = [st = &state->state](const nix::SourcePath & path) {
++            return st->pnixRecorded(path);
++        };
++    }
++    NIXC_CATCH_ERRS
++}
++
+ nix_err nix_value_force_deep(nix_c_context * context, EvalState * state, nix_value * value)
+ {
+     if (context)
+diff --git a/src/libexpr-c/nix_api_expr.h b/src/libexpr-c/nix_api_expr.h
+index 3623ee0..c0496b5 100644
+--- a/src/libexpr-c/nix_api_expr.h
++++ b/src/libexpr-c/nix_api_expr.h
+@@ -176,6 +176,29 @@ nix_err nix_value_call_multi(
+  */
+ nix_err nix_value_force(nix_c_context * context, EvalState * state, nix_value * value);
+ 
++/**
++ * @brief Forces several values at once on the parallel evaluator's workers.
++ *
++ * Equivalent to nix_value_force on each value, but they are evaluated
++ * concurrently when parallel evaluation is enabled (eval-cores).
++ *
++ * @param[out] context Optional, stores error information
++ * @param[in] state The state of the evaluation.
++ * @param[in,out] values the values to force
++ * @param[in] n how many values there are
++ */
++nix_err nix_values_force_parallel(nix_c_context * context, EvalState * state, nix_value ** values, size_t n);
++
++/**
++ * @brief Records what evaluations in this state read from local sources.
++ *
++ * See nix_locked_flake_pnix_deps.
++ *
++ * @param[out] context Optional, stores error information
++ * @param[in] state The state of the evaluation.
++ */
++nix_err nix_eval_state_pnix_record_reads(nix_c_context * context, EvalState * state);
++
+ /**
+  * @brief Forces the deep evaluation of a Nix value.
+  *
+diff --git a/src/libexpr/eval-error.cc b/src/libexpr/eval-error.cc
+index ba72b05..0a3d464 100644
+--- a/src/libexpr/eval-error.cc
++++ b/src/libexpr/eval-error.cc
+@@ -148,6 +148,7 @@ void StackOverflowError::anchor() {}
+ void InvalidPathError::anchor() {}
+ 
+ void IFDError::anchor() {}
++void PnixDeclined::anchor() {}
+ 
+ void RecoverableEvalError::anchor() {}
+ 
 diff --git a/src/libexpr/eval.cc b/src/libexpr/eval.cc
-index 90be092..69afa0f 100644
+index 0b7dc58..4458756 100644
 --- a/src/libexpr/eval.cc
 +++ b/src/libexpr/eval.cc
-@@ -604,6 +604,8 @@ void Value::mkPrimOp(PrimOp * p)
+@@ -1,4 +1,5 @@
+ #include "nix/expr/eval.hh"
++#include "nix/util/finally.hh"
+ #include "nix/expr/eval-error.hh"
+ #include "nix/expr/eval-settings.hh"
+ #include "nix/expr/primops.hh"
+@@ -289,6 +290,7 @@ EvalState::EvalState(
+     , settings{settings}
+     , sharedValues(make_ref<decltype(sharedValues)::element_type>())
+     , pnixIdentities(make_ref<PnixIdentities>())
++    , pnixReads(make_ref<PnixReads>())
+     , symbols(StaticEvalSymbols::staticSymbolTable())
+     , repair(NoRepair)
+     , storeFS(makeMountedSourceAccessor({
+@@ -452,6 +454,10 @@ void EvalState::allowPathLegacy(const std::string & path)
+ 
+ void EvalState::allowPath(const StorePath & storePath)
+ {
++    if (pnixReads->enabled) {
++        std::lock_guard lock(pnixReads->mutex);
++        pnixReads->allowed.insert(storePath);
++    }
+     if (auto rootFS2 = rootFS.dynamic_pointer_cast<AllowListSourceAccessor>())
+         rootFS2->allowPrefix(CanonPath(store->printStorePath(storePath)));
+ }
+@@ -599,6 +605,8 @@ void Value::mkPrimOp(PrimOp * p)
      setStorage(p);
  }
  
@@ -248,7 +163,7 @@ index 90be092..69afa0f 100644
  Value * EvalState::addPrimOp(PrimOp && primOp)
  {
      /* Hack to make constants lazy: turn them into a application of
-@@ -627,6 +629,7 @@ Value * EvalState::addPrimOp(PrimOp && primOp)
+@@ -622,6 +630,7 @@ Value * EvalState::addPrimOp(PrimOp && primOp)
      auto envName = symbols.create(primOp.name);
      if (hasPrefix(primOp.name, "__"))
          primOp.name = primOp.name.substr(2);
@@ -256,28 +171,67 @@ index 90be092..69afa0f 100644
  
      Value * v = allocValue();
      v->mkPrimOp(new PrimOp(primOp));
-@@ -1284,7 +1287,7 @@ bool EvalState::pnixRecorded(const SourcePath & path)
-     return pnixReadLog(abs.substr(0, abs.find('/', storeDir.size()))) != nullptr;
- }
+@@ -1168,6 +1177,8 @@ Value * ExprFloat::maybeThunk(EvalState & state, Env & env)
  
--void EvalState::pnixResetChangingFiles()
-+void EvalState::pnixForgetFiles()
+ Value * ExprPath::maybeThunk(EvalState & state, Env & env)
  {
-     /* A file in the store other than a local source's copy cannot change,
-        so its value stays; everything else is evaluated again. */
-@@ -1297,13 +1300,41 @@ void EvalState::pnixResetChangingFiles()
-     };
-     importResolutionCache->erase_if([&](auto & kv) { return changing(kv.first) || changing(kv.second); });
-     fileEvalCache->erase_if([&](auto & kv) { return changing(kv.first); });
--    inputCache->clear();
-     lookupPathResolved->clear();
-     rootFS->invalidateCache();
-     for (auto & ext : extensions)
-         ext->resetFileCache();
++    if (pnixForeign)
++        return Expr::maybeThunk(state, env);
+     state.nrAvoided++;
+     return &v;
+ }
+@@ -1224,6 +1235,8 @@ void EvalState::evalFile(const SourcePath & path, Value & v, bool mustBeTrivial)
+ 
+     if (!resolvedPath) {
+         resolvedPath = resolveExprPath(path);
++        if (path.accessor == rootFS && !pnixSameSource(path.path.abs(), resolvedPath->path.abs()))
++            pnixNamed(resolvedPath->path.abs(), nullptr, noPos);
+         importResolutionCache->emplace(path, *resolvedPath);
+     }
+ 
+@@ -1255,6 +1268,72 @@ void EvalState::evalFile(const SourcePath & path, Value & v, bool mustBeTrivial)
+     v = *vExpr;
  }
  
++thread_local bool EvalState::pnixMountingRoot = false;
++
++bool EvalState::pnixRecorded(const SourcePath & path)
++{
++    if (&*path.accessor != &*rootFS)
++        return false;
++    auto abs = path.path.abs();
++    auto storeDir = store->storeDir + "/";
++    if (!abs.starts_with(storeDir))
++        return false;
++    return pnixReadLog(abs.substr(0, abs.find('/', storeDir.size()))) != nullptr;
++}
++
++void EvalState::pnixForgetFiles()
++{
++    /* A file in the store other than a local source's copy cannot change,
++       so its value stays; everything else is evaluated again. */
++    auto changing = [&](const SourcePath & path) {
++        auto abs = path.path.abs();
++        auto storeDir = store->storeDir + "/";
++        if (!abs.starts_with(storeDir))
++            return true;
++        return pnixReadLog(abs.substr(0, abs.find('/', storeDir.size()))) != nullptr;
++    };
++    importResolutionCache->erase_if([&](auto & kv) { return changing(kv.first) || changing(kv.second); });
++    fileEvalCache->erase_if([&](auto & kv) { return changing(kv.first); });
++    lookupPathResolved->clear();
++    rootFS->invalidateCache();
++    for (auto & ext : extensions)
++        ext->resetFileCache();
++}
++
 +void EvalState::pnixResetChangingFiles()
 +{
++    pnixAwaitEarlierWork();
++    {
++        std::lock_guard lock(pnixReads->mutex);
++        pnixReads->allowed.clear();
++    }
 +    pnixForgetFiles();
 +    inputCache->clear();
 +}
@@ -308,7 +262,16 @@ index 90be092..69afa0f 100644
  void EvalState::resetFileCache()
  {
      importResolutionCache->clear();
-@@ -1481,6 +1512,8 @@ void ExprAttrs::eval(EvalState & state, Env & env, Value & v)
+@@ -1343,6 +1422,8 @@ void ExprString::eval(EvalState & state, Env & env, Value & v)
+ 
+ void ExprPath::eval(EvalState & state, Env & env, Value & v)
+ {
++    if (pnixForeign)
++        state.pnixNamed(this->v.pathStrView(), nullptr, noPos);
+     v = this->v;
+ }
+ 
+@@ -1432,6 +1513,8 @@ void ExprAttrs::eval(EvalState & state, Env & env, Value & v)
          if (nameVal.type() == nNull)
              continue;
          state.forceStringNoCtx(nameVal, i.pos, "while evaluating the name of a dynamic attribute");
@@ -317,7 +280,7 @@ index 90be092..69afa0f 100644
          auto nameSym = state.symbols.create(nameVal.string_view());
          if (sort)
              // FIXME: inefficient
-@@ -1877,6 +1910,8 @@ static void callPrimOpApp(
+@@ -1828,6 +1911,8 @@ static void callPrimOpApp(
          auto pos2 = vCur.determinePos(noPos);
          vCur.reset();
          fn.impl(state, pos2, vArgs, vCur);
@@ -326,7 +289,7 @@ index 90be092..69afa0f 100644
      } catch (Error & e) {
          if (fn.addTrace)
              state.addErrorTrace(e, pos, "while calling the '%1%' builtin", fn.name);
-@@ -2009,6 +2044,8 @@ void EvalState::callFunction(Value & fun, std::span<Value *> args, Value & vRes,
+@@ -1958,6 +2043,8 @@ void EvalState::callFunction(Value & fun, std::span<Value *> args, Value & vRes,
                      auto pos = vCur.determinePos(noPos);
                      vCur.reset();
                      fn->impl(*this, pos, args.data(), vCur);
@@ -335,7 +298,7 @@ index 90be092..69afa0f 100644
                  } catch (Error & e) {
                      if (fn->addTrace)
                          addErrorTrace(e, pos, "while calling the '%1%' builtin", fn->name);
-@@ -2196,8 +2233,55 @@ void ExprOpNot::eval(EvalState & state, Env & env, Value & v)
+@@ -2145,8 +2232,55 @@ void ExprOpNot::eval(EvalState & state, Env & env, Value & v)
      v.mkBool(!state.evalBool(env, e, getPos(), "in the argument of the not operator")); // XXX: FIXME: !
  }
  
@@ -391,7 +354,7 @@ index 90be092..69afa0f 100644
      Value v1;
      e1->eval(state, env, v1);
      Value v2;
-@@ -2207,6 +2291,10 @@ void ExprOpEq::eval(EvalState & state, Env & env, Value & v)
+@@ -2156,6 +2290,10 @@ void ExprOpEq::eval(EvalState & state, Env & env, Value & v)
  
  void ExprOpNEq::eval(EvalState & state, Env & env, Value & v)
  {
@@ -402,7 +365,27 @@ index 90be092..69afa0f 100644
      Value v1;
      e1->eval(state, env, v1);
      Value v2;
-@@ -3212,12 +3300,17 @@ bool EvalState::eqValues(Value & v1, Value & v2, const PosIdx pos, std::string_v
+@@ -2392,7 +2530,10 @@ void ExprConcatStrings::eval(EvalState & state, Env & env, Value & v)
+         for (const auto & part : strings) {
+             resultStr += *part;
+         }
+-        v.mkPath(state.rootPath(CanonPath(resultStr)), state.mem);
++        CanonPath result(resultStr);
++        if (!state.pnixSameSource(*strings.front(), result.abs()))
++            state.pnixNamed(result.abs(), nullptr, pos);
++        v.mkPath(state.rootPath(std::move(result)), state.mem);
+     } else {
+         auto & resultStr = StringData::alloc(state.mem, sSize);
+         auto * tmp = resultStr.data();
+@@ -2840,6 +2981,7 @@ SourcePath EvalState::coerceToPath(const PosIdx pos, Value & v, NixStringContext
+     auto path = coerceToString(pos, v, context, errorCtx, false, false, true).toOwned();
+     if (path == "" || path[0] != '/')
+         error<EvalError>("string '%1%' doesn't represent an absolute path", path).withTrace(pos, errorCtx).debugThrow();
++    pnixNamed(path, &context, pos);
+     return rootPath(CanonPath(path));
+ }
+ 
+@@ -3161,12 +3303,17 @@ bool EvalState::eqValues(Value & v1, Value & v2, const PosIdx pos, std::string_v
          return v1.boolean() == v2.boolean();
  
      case nString:
@@ -424,8 +407,40 @@ index 90be092..69afa0f 100644
  
      case nNull:
          return true;
+diff --git a/src/libexpr/include/nix/expr/eval-error.hh b/src/libexpr/include/nix/expr/eval-error.hh
+index 8dce750..8afc138 100644
+--- a/src/libexpr/include/nix/expr/eval-error.hh
++++ b/src/libexpr/include/nix/expr/eval-error.hh
+@@ -77,6 +77,13 @@ public:
+ 
+ MakeError(IFDError, EvalBaseError);
+ 
++/**
++ * pnix: a resident evaluator cannot tell what a fresh evaluation would do
++ * (EvalState::pnixNamed), so it does not answer. Like interruption, it says
++ * nothing about the value that was being evaluated, which stays as it was.
++ */
++MakeError(PnixDeclined, Error);
++
+ /**
+  * An evaluation error which should be retried instead of rethrown.
+  *
+diff --git a/src/libexpr/include/nix/expr/eval-inline.hh b/src/libexpr/include/nix/expr/eval-inline.hh
+index 493ef78..15ee377 100644
+--- a/src/libexpr/include/nix/expr/eval-inline.hh
++++ b/src/libexpr/include/nix/expr/eval-inline.hh
+@@ -178,6 +178,9 @@ void ValueStorage<ptrSize, std::enable_if_t<detail::useBitPackedValueStorage<ptr
+         } catch (Interrupted &) {
+             finish(p0_, p1_);
+             throw;
++        } catch (PnixDeclined &) {
++            finish(p0_, p1_);
++            throw;
+         } catch (...) {
+             setStorage(new Value::Failed{.ex = std::current_exception()});
+             throw;
 diff --git a/src/libexpr/include/nix/expr/eval.hh b/src/libexpr/include/nix/expr/eval.hh
-index bd99d92..c8180d3 100644
+index d0ab01f..e7f9569 100644
 --- a/src/libexpr/include/nix/expr/eval.hh
 +++ b/src/libexpr/include/nix/expr/eval.hh
 @@ -145,6 +145,14 @@ struct PrimOp
@@ -443,11 +458,58 @@ index bd99d92..c8180d3 100644
      /**
       * Validity check to be performed by functions that introduce primops,
       * such as RegisterPrimOp() and Value::mkPrimOp().
-@@ -494,6 +502,18 @@ public:
-          * the flake called most recently from it, by lock file node.
-          */
-         std::map<std::string, std::map<std::string, std::string>> inputs;
+@@ -407,6 +415,185 @@ public:
+ 
+     const ref<PnixIdentities> pnixIdentities;
+ 
++    /**
++     * What evaluations read from sources that can change from one evaluation
++     * to the next: local git checkouts and `path:` inputs. While recording is
++     * on (a resident evaluator turns it on), each such source is mounted
++     * through an accessor that notes every read, so the evaluator can tell
++     * whether an earlier answer still holds for a later revision.
++     */
++    struct PnixReadLog
++    {
++        std::mutex mutex;
++        /**
++         * "<kind>:<path>" (F file, S stat, D directory, L link) to a digest
++         * of what the read returned.
++         */
++        std::map<std::string, std::string> reads;
++        /**
++         * The source's store path itself was used (copied into a derivation
++         * or a file), so the whole tree matters.
++         */
++        bool whole = false;
++        /**
++         * Its metadata (rev, lastModified, narHash...) was used.
++         */
++        bool meta = false;
++        /**
++         * The accessor the reads went to, for copying it without recording.
++         */
++        std::shared_ptr<SourceAccessor> source;
++        std::string name;
++        /** The store path the source is mounted at. */
++        std::string storePath;
 +
++        /** Note that the whole tree was used. */
++        void noteWhole();
++
++        /** Note that the metadata was used. */
++        void noteMeta();
++    };
++
++    struct PnixReads
++    {
++        bool enabled = false;
++        std::mutex mutex;
++        /**
++         * By the store path the source is mounted at; a source mounted again
++         * at the same path keeps its log.
++         */
++        std::map<std::string, std::shared_ptr<PnixReadLog>> logs;
 +        /**
 +         * What the request being answered was computed from, since
 +         * `pnixBegin`: the reads of the flake asked about are in its log,
@@ -459,13 +521,20 @@ index bd99d92..c8180d3 100644
 +         * Something was fetched that nothing identifies by content.
 +         */
 +        bool unlocked = false;
-     };
- 
-     const ref<PnixReads> pnixReads;
-@@ -503,6 +523,64 @@ public:
-     /** Whether `path` is in a local source whose reads are recorded. */
-     bool pnixRecorded(const SourcePath & path);
- 
++        /**
++         * The store paths this request may read as far as a fresh
++         * evaluation would know (pnixNamed).
++         */
++        std::set<StorePath> allowed;
++    };
++
++    const ref<PnixReads> pnixReads;
++
++    std::shared_ptr<PnixReadLog> pnixReadLog(std::string_view storePath);
++
++    /** Whether `path` is in a local source whose reads are recorded. */
++    bool pnixRecorded(const SourcePath & path);
++
 +    /**
 +     * Start recording what a request is computed from: the source of the
 +     * flake it asks about, at `root`, is locked and mounted, and nothing
@@ -477,6 +546,27 @@ index bd99d92..c8180d3 100644
 +     * earlier request is still going on.
 +     */
 +    void pnixBegin(const StorePath & root);
++
++    /** Wait for work that earlier requests left behind. */
++    void pnixAwaitEarlierWork();
++
++    /**
++     * An evaluation may read the store paths it made or fetched. Those of
++     * earlier requests stay readable in an evaluator that stays, because
++     * shared values lead to them, so a path that is only named, by a
++     * string without context or a literal, could be read here and not in a
++     * fresh evaluation. This is called where a name becomes a path. When
++     * the path is one that this request is not known to have been allowed,
++     * and an earlier one was, it throws `PnixDeclined`, and the command
++     * that asked evaluates for itself.
++     */
++    void pnixNamed(std::string_view path, const NixStringContext * context, const PosIdx pos);
++
++    /** This request may read the sources in `context`. */
++    void pnixAllow(const NixStringContext & context);
++
++    /** Whether two paths are in the same store path (or nothing is recorded). */
++    bool pnixSameSource(std::string_view a, std::string_view b);
 +
 +    /** The request is answered; its record stays until the next begins. */
 +    void pnixEnd();
@@ -524,23 +614,56 @@ index bd99d92..c8180d3 100644
 +    /** The hash in the store path of the flake asked about. */
 +    std::string pnixRootHash;
 +
-     /** Set while the flake being locked is fetched; `mountInput` takes it. */
-     static thread_local bool pnixMountingRoot;
++    /** Set while the flake being locked is fetched; `mountInput` takes it. */
++    static thread_local bool pnixMountingRoot;
++
++    /**
++     * Whether the read `key` (as recorded in a PnixReadLog) still returns
++     * `digest` from `accessor`.
++     */
++    static bool pnixReadHolds(SourceAccessor & accessor, const std::string & key, const std::string & digest);
++
++    /**
++     * The key by which a recorded source is matched to a lock file node, or
++     * nothing for an input that is not recorded.
++     */
++    static std::optional<std::string> pnixInputKey(const fetchers::Input & input);
++
++    /**
++     * Text about to be stored (a derivation's strings, a file from
++     * builtins.toFile) that mentions the store path of a recorded source,
++     * with or without string context (a string whose context was
++     * discarded), depends on the whole tree. `pnixMentionTargets` lists
++     * the recorded sources' hash parts (none unless recording), and
++     * `pnixNoteMention` marks those that `text` mentions.
++     */
++    using PnixMentionTargets = std::vector<std::pair<std::string, std::shared_ptr<PnixReadLog>>>;
++    PnixMentionTargets pnixMentionTargets();
++    static void pnixNoteMention(const PnixMentionTargets & targets, std::string_view text);
++
+     SymbolTable symbols;
+     PosTable positions;
  
-@@ -800,6 +878,9 @@ public:
-      */
-     void pnixResetChangingFiles();
+@@ -658,6 +845,15 @@ public:
  
+     void resetFileCache();
+ 
++    /**
++     * Like resetFileCache, but keeps the values of files in the store
++     * that cannot change: everything but the copies of local sources.
++     */
++    void pnixResetChangingFiles();
++
 +    /** The part of it that does not forget which sources were fetched. */
 +    void pnixForgetFiles();
 +
      /**
       * Look up a file in the search path.
       */
-@@ -1336,6 +1417,13 @@ public:
-          * innermost thunk of this fiber.
-          */
-         uint32_t pnixDeps = 0;
+@@ -1188,6 +1384,13 @@ public:
+     struct EvalContext
+     {
+         std::shared_ptr<const Provenance> provenance;
 +
 +        /**
 +         * Set for a call of builtins.substring whose result is only
@@ -551,6 +674,19 @@ index bd99d92..c8180d3 100644
      };
  
      /**
+diff --git a/src/libexpr/include/nix/expr/nixexpr.hh b/src/libexpr/include/nix/expr/nixexpr.hh
+index 09fd030..8849ed6 100644
+--- a/src/libexpr/include/nix/expr/nixexpr.hh
++++ b/src/libexpr/include/nix/expr/nixexpr.hh
+@@ -201,6 +201,8 @@ struct ExprString : Expr
+ struct ExprPath : Expr
+ {
+     Value v;
++    /** pnix: the path is not in the source of the file it is written in (EvalState::pnixNamed). */
++    bool pnixForeign = false;
+ 
+     /**
+      * @param accessor Must outlive this `ExprPath`. Use
 diff --git a/src/libexpr/include/nix/expr/parallel-eval.hh b/src/libexpr/include/nix/expr/parallel-eval.hh
 index bc4730f..a0d4dcc 100644
 --- a/src/libexpr/include/nix/expr/parallel-eval.hh
@@ -583,97 +719,289 @@ index 1563c4c..61d8b21 100644
      }
  
      /* Wake up one worker per item, but only workers that are asleep
+diff --git a/src/libexpr/parser.y b/src/libexpr/parser.y
+index a2b151d..9658c26 100644
+--- a/src/libexpr/parser.y
++++ b/src/libexpr/parser.y
+@@ -430,7 +430,9 @@ path_start
+         /* add back in the trailing '/' to the first segment */
+         if (literal.size() > 1 && literal.back() == '/')
+           path += '/';
+-        $$ = state->exprs.addPath(state->rootFS, path);
++        auto e = state->exprs.addPath(state->rootFS, path);
++        e->pnixForeign = true;
++        $$ = e;
+     } else {
+         /* check for short path literals */
+         diagnose(state->settings.lintShortPathLiterals, [&](bool) -> std::optional<ParseError> {
+@@ -446,7 +448,10 @@ path_start
+         /* add back in the trailing '/' to the first segment */
+         if (literal.size() > 1 && literal.back() == '/')
+           path += '/';
+-        $$ = state->exprs.addPath(state->basePath.accessor, path);
++        auto e = state->exprs.addPath(state->basePath.accessor, path);
++        /* `..` can lead out of the file's source. */
++        e->pnixForeign = path.size() < 2 || state->basePath.path.isRoot() || literal.find("..") != literal.npos;
++        $$ = e;
+     }
+   }
+   | HPATH {
 diff --git a/src/libexpr/paths.cc b/src/libexpr/paths.cc
-index 9664c8b..c9a629e 100644
+index 21a9dd4..16ecd6b 100644
 --- a/src/libexpr/paths.cc
 +++ b/src/libexpr/paths.cc
-@@ -9,6 +9,12 @@
- #include "nix/util/hash.hh"
- #include "nix/util/serialise.hh"
- 
+@@ -2,9 +2,446 @@
+ #include "nix/expr/eval.hh"
+ #include "nix/util/mounted-source-accessor.hh"
+ #include "nix/fetchers/fetch-to-store.hh"
++#include "nix/fetchers/fetchers.hh"
++#include "nix/fetchers/filtering-source-accessor.hh"
++#include "nix/fetchers/attrs.hh"
++#include "nix/util/forwarding-source-accessor.hh"
++#include "nix/util/hash.hh"
++#include "nix/util/serialise.hh"
++
 +#include "nix/expr/parallel-eval.hh"
 +
 +#include <algorithm>
 +#include <chrono>
 +#include <thread>
 +
- #include <nlohmann/json.hpp>
++#include <nlohmann/json.hpp>
  
  namespace nix {
-@@ -48,19 +54,28 @@ std::string pnixDirDigest(const SourceAccessor::DirEntries & entries)
- struct PnixRecordingAccessor : ForwardingSourceAccessor
- {
-     std::shared_ptr<EvalState::PnixReadLog> log;
+ 
++namespace {
++
++std::string pnixFileDigest(SourceAccessor & accessor, const CanonPath & path)
++{
++    HashSink hashSink(HashAlgorithm::SHA256);
++    accessor.readFile(path, hashSink);
++    return hashSink.finish().hash.to_string(HashFormat::Base16, false);
++}
++
++std::string pnixStatDigest(const std::optional<SourceAccessor::Stat> & st)
++{
++    if (!st)
++        return "none";
++    return std::to_string(st->type) + (st->isExecutable ? "x" : "-");
++}
++
++std::string pnixDirDigest(const SourceAccessor::DirEntries & entries)
++{
++    HashSink hashSink(HashAlgorithm::SHA256);
++    for (auto & [name, type] : entries) {
++        hashSink(name);
++        hashSink(type ? std::to_string(*type) : std::string("?"));
++        hashSink(std::string_view("\0", 1));
++    }
++    return hashSink.finish().hash.to_string(HashFormat::Base16, false);
++}
++
++/**
++ * Forwards to the source it wraps and notes every read in a PnixReadLog.
++ * It never offers a fingerprint or a physical path, so nothing copies or
++ * reads the source past it.
++ */
++struct PnixRecordingAccessor : ForwardingSourceAccessor
++{
++    std::shared_ptr<EvalState::PnixReadLog> log;
 +    /** What was fetched; `next` can be its copy in the store. */
 +    ref<SourceAccessor> fetched;
- 
--    PnixRecordingAccessor(ref<SourceAccessor> next, std::shared_ptr<EvalState::PnixReadLog> log)
++
 +    PnixRecordingAccessor(
 +        ref<SourceAccessor> next, std::shared_ptr<EvalState::PnixReadLog> log, ref<SourceAccessor> fetched)
-         : ForwardingSourceAccessor(next)
-         , log(std::move(log))
++        : ForwardingSourceAccessor(next)
++        , log(std::move(log))
 +        , fetched(fetched)
-     {
-     }
- 
++    {
++    }
++
 +    std::string showPath(const CanonPath & path) override
 +    {
 +        return fetched->showPath(path);
 +    }
 +
-     void note(std::string key, std::string digest)
-     {
-         /* A source other than the flake being locked, such as a checkout
-            of nixpkgs given as an input, is used as a whole: one event, not
-            one per file, which for a large tree would make every set large. */
--        if (!log->regions) {
-+        if (!log->regions && pnixdeps::enabled) {
-             log->noteWhole();
-             std::lock_guard lock(log->mutex);
-             log->reads.emplace(std::move(key), std::move(digest));
-@@ -109,12 +124,12 @@ struct PnixRecordingAccessor : ForwardingSourceAccessor
- 
-     std::optional<time_t> getLastModified() override
-     {
--        return next->getLastModified();
++    void note(std::string key, std::string digest)
++    {
++        std::lock_guard lock(log->mutex);
++        log->reads.emplace(std::move(key), std::move(digest));
++    }
++
++    void readFile(const CanonPath & path, Sink & sink, fun<void(uint64_t)> sizeCallback) override
++    {
++        HashSink hashSink(HashAlgorithm::SHA256);
++        TeeSink tee(sink, hashSink);
++        next->readFile(path, tee, sizeCallback);
++        note("F:" + path.abs(), hashSink.finish().hash.to_string(HashFormat::Base16, false));
++    }
++
++    std::optional<Stat> maybeLstat(const CanonPath & path) override
++    {
++        auto st = next->maybeLstat(path);
++        note("S:" + path.abs(), pnixStatDigest(st));
++        return st;
++    }
++
++    DirEntries readDirectory(const CanonPath & path) override
++    {
++        auto entries = next->readDirectory(path);
++        note("D:" + path.abs(), pnixDirDigest(entries));
++        return entries;
++    }
++
++    std::string readLink(const CanonPath & path) override
++    {
++        auto target = next->readLink(path);
++        note("L:" + path.abs(), target);
++        return target;
++    }
++
++    std::optional<std::filesystem::path> getPhysicalPath(const CanonPath & path) override
++    {
++        return std::nullopt;
++    }
++
++    std::optional<time_t> getLastModified() override
++    {
 +        return fetched->getLastModified();
-     }
- 
-     std::shared_ptr<const Provenance> getProvenance(const CanonPath & path) override
-     {
--        return next->getProvenance(path);
++    }
++
++    std::shared_ptr<const Provenance> getProvenance(const CanonPath & path) override
++    {
 +        return fetched->getProvenance(path);
-     }
- };
- 
-@@ -165,7 +180,11 @@ EvalState::PnixMentionTargets EvalState::pnixMentionTargets()
-         return targets;
-     std::lock_guard lock(pnixReads->mutex);
-     for (auto & [path, log] : pnixReads->logs)
--        if (auto storePath = store->maybeParseStorePath(path))
-+        /* A source other than the flake asked about is identified by the
-+           lock file; values kept across revisions name all of them. */
-+        if (!pnixdeps::keepValues && log != pnixReads->root)
-+            continue;
-+        else if (auto storePath = store->maybeParseStorePath(path))
-             targets.emplace_back(std::string(storePath->hashPart()), log);
-     return targets;
- }
-@@ -177,6 +196,179 @@ void EvalState::pnixNoteMention(const PnixMentionTargets & targets, std::string_
-             log->noteWhole();
- }
- 
-+void EvalState::pnixBegin(const StorePath & root)
++    }
++};
++
++} // namespace
++
++void EvalState::PnixReadLog::noteWhole()
++{
++    std::lock_guard lock(mutex);
++    whole = true;
++}
++
++void EvalState::PnixReadLog::noteMeta()
++{
++    std::lock_guard lock(mutex);
++    meta = true;
++}
++
++std::optional<std::string> EvalState::pnixInputKey(const fetchers::Input & input)
++{
++    auto type = input.getType();
++    auto attrs = input.toAttrs();
++    if (type == "path") {
++        auto path = fetchers::maybeGetStrAttr(attrs, "path");
++        if (!path || !path->starts_with("/"))
++            return std::nullopt;
++    } else if (type == "git") {
++        auto url = fetchers::maybeGetStrAttr(attrs, "url");
++        if (!url || !url->starts_with("file:"))
++            return std::nullopt;
++    } else
++        return std::nullopt;
++    for (auto name :
++         {"rev", "lastModified", "lastModifiedDate", "revCount", "narHash", "dirtyRev", "dirtyShortRev", "shortRev", "ref"})
++        attrs.erase(name);
++    return fetchers::attrsToJSON(attrs).dump();
++}
++
++EvalState::PnixMentionTargets EvalState::pnixMentionTargets()
++{
++    PnixMentionTargets targets;
++    if (!pnixReads->enabled)
++        return targets;
++    std::lock_guard lock(pnixReads->mutex);
++    /* A source other than the flake asked about is identified by the lock
++       file. */
++    if (auto & root = pnixReads->root)
++        if (auto storePath = store->maybeParseStorePath(root->storePath))
++            targets.emplace_back(std::string(storePath->hashPart()), root);
++    return targets;
++}
++
++void EvalState::pnixNoteMention(const PnixMentionTargets & targets, std::string_view text)
++{
++    for (auto & [hashPart, log] : targets)
++        if (text.find(hashPart) != text.npos)
++            log->noteWhole();
++}
++
++void EvalState::pnixAwaitEarlierWork()
 +{
 +    /* Work started in the background for an earlier request reads its
-+       sources, and leaves what it read in the caches cleared below. */
++       sources, and leaves what it read in the caches that are cleared for
++       the next one. */
 +    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 +    while (executor->nrOutstanding.load() != 0) {
 +        if (std::chrono::steady_clock::now() > deadline)
 +            throw Error("work of an earlier request is still going on");
 +        std::this_thread::sleep_for(std::chrono::milliseconds(1));
 +    }
++}
 +
++/** The store path a path is in, if any. */
++static std::optional<StorePath> pnixSourceOf(const Store & store, std::string_view path)
++{
++    auto prefix = store.storeDir + "/";
++    if (!path.starts_with(prefix))
++        return std::nullopt;
++    if (auto storePath = store.maybeParseStorePath(path.substr(0, path.find('/', prefix.size()))))
++        return *storePath;
++    return std::nullopt;
++}
++
++bool EvalState::pnixSameSource(std::string_view a, std::string_view b)
++{
++    return !pnixReads->enabled || pnixSourceOf(*store, a) == pnixSourceOf(*store, b);
++}
++
++void EvalState::pnixAllow(const NixStringContext & context)
++{
++    std::lock_guard lock(pnixReads->mutex);
++    for (auto & c : context)
++        if (auto o = std::get_if<NixStringContextElem::Opaque>(&c.raw))
++            pnixReads->allowed.insert(o->path);
++}
++
++void EvalState::pnixNamed(std::string_view path, const NixStringContext * context, const PosIdx pos)
++{
++    if (!pnixReads->enabled)
++        return;
++    auto source = pnixSourceOf(*store, CanonPath(path).abs());
++    if (!source)
++        return;
++    if (context) {
++        for (auto & c : *context)
++            /* The output of a derivation is allowed when it is built. */
++            if (!std::holds_alternative<NixStringContextElem::Opaque>(c.raw))
++                return;
++        /* Whatever made the context allowed the path, also when that was
++           for another request. */
++        pnixAllow(*context);
++    }
++    {
++        std::lock_guard lock(pnixReads->mutex);
++        if (pnixReads->allowed.contains(*source))
++            return;
++    }
++    /* Code of the source itself could only be read because it is allowed. */
++    if (pos) {
++        auto origin = positions.originOf(pos);
++        if (auto file = std::get_if<SourcePath>(&origin); file && pnixSourceOf(*store, file->path.abs()) == source)
++            return;
++    }
++    auto allowList = rootFS.dynamic_pointer_cast<AllowListSourceAccessor>();
++    if (allowList && allowList->isAllowed(CanonPath(store->printStorePath(*source))))
++        throw PnixDeclined(
++            "'%s' is named without a reference to it, and only an earlier request is known to have been allowed to read it",
++            store->printStorePath(*source));
++}
++
++void EvalState::pnixBegin(const StorePath & root)
++{
++    pnixAwaitEarlierWork();
 +    pnixForgetFiles();
 +
 +    std::lock_guard lock(pnixReads->mutex);
@@ -836,23 +1164,60 @@ index 9664c8b..c9a629e 100644
 +            look(*arg, 0);
 +}
 +
- std::shared_ptr<EvalState::PnixReadLog> EvalState::pnixReadLog(std::string_view storePath)
++std::shared_ptr<EvalState::PnixReadLog> EvalState::pnixReadLog(std::string_view storePath)
++{
++    std::lock_guard lock(pnixReads->mutex);
++    auto i = pnixReads->logs.find(std::string(storePath));
++    return i == pnixReads->logs.end() ? nullptr : i->second;
++}
++
++bool EvalState::pnixReadHolds(SourceAccessor & accessor, const std::string & key, const std::string & digest)
++{
++    if (key.size() < 3 || key[1] != ':')
++        return false;
++    CanonPath path(key.substr(2));
++    try {
++        switch (key[0]) {
++        case 'F':
++            return pnixFileDigest(accessor, path) == digest;
++        case 'S':
++            return pnixStatDigest(accessor.maybeLstat(path)) == digest;
++        case 'D':
++            return pnixDirDigest(accessor.readDirectory(path)) == digest;
++        case 'L':
++            return accessor.readLink(path) == digest;
++        default:
++            return false;
++        }
++    } catch (Error &) {
++        return false;
++    }
++}
++
+ SourcePath EvalState::rootPath(CanonPath path)
  {
-     std::lock_guard lock(pnixReads->mutex);
-@@ -308,23 +500,36 @@ StorePath EvalState::mountInput(
+     return {rootFS, std::move(path)};
+@@ -25,6 +462,11 @@ SourcePath EvalState::storePath(const StorePath & path)
+ StorePath EvalState::devirtualize(const StorePath & path, StringMap * rewrites)
+ {
+     if (auto mount = storeFS->getMount(CanonPath(store->printStorePath(path)))) {
++        if (auto log = pnixReadLog(store->printStorePath(path))) {
++            log->noteWhole();
++            if (log->source)
++                mount = log->source;
++        }
+         auto storePath = fetchToStore(
+             fetchSettings,
+             *store,
+@@ -99,7 +541,35 @@ StorePath EvalState::mountInput(
+         return _narHash;
+     };
  
-     std::shared_ptr<PnixReadLog> pnixLog;
-     bool root = std::exchange(pnixMountingRoot, false);
--    if (pnixReads->enabled && pnixInputKey(input)) {
+-    storeFS->mount(CanonPath(store->printStorePath(storePath)), accessor);
++    std::shared_ptr<PnixReadLog> pnixLog;
++    bool root = std::exchange(pnixMountingRoot, false);
 +    if (pnixReads->enabled && !root && !originalInput.isLocked(fetchSettings)) {
-         std::lock_guard lock(pnixReads->mutex);
--        auto & log = pnixReads->logs[store->printStorePath(storePath)];
--        if (!log) {
--            log = std::make_shared<PnixReadLog>();
--            log->source = accessor.get_ptr();
--            log->name = input.getName();
--            log->storePath = store->printStorePath(storePath);
--            log->checkout = *pnixInputKey(input);
++        std::lock_guard lock(pnixReads->mutex);
 +        pnixReads->unlocked = true;
 +    }
 +    auto mountPoint = store->printStorePath(storePath);
@@ -872,29 +1237,36 @@ index 9664c8b..c9a629e 100644
 +                log->source = source.get_ptr();
 +                log->name = input.getName();
 +                log->storePath = mountPoint;
-+                log->checkout = pnixInputKey(input).value_or(mountPoint);
 +            }
-+            if (root)
-+                log->regions = true;
 +            pnixLog = log;
-         }
--        if (root)
--            log->regions = true;
--        pnixLog = log;
--        storeFS->mount(
--            CanonPath(store->printStorePath(storePath)), make_ref<PnixRecordingAccessor>(accessor, pnixLog));
++        }
 +        storeFS->mount(CanonPath(mountPoint), make_ref<PnixRecordingAccessor>(source, pnixLog, accessor));
-     } else
--        storeFS->mount(CanonPath(store->printStorePath(storePath)), accessor);
++    } else
 +        storeFS->mount(CanonPath(mountPoint), accessor);
  
      if (forceNarHash
          || (requireLockable && (!settings.lazyTrees || !settings.lazyLocks || !input.isLocked(fetchSettings))
 diff --git a/src/libexpr/primops.cc b/src/libexpr/primops.cc
-index 19e59b3..f6c86e2 100644
+index f7f81d3..ef33567 100644
 --- a/src/libexpr/primops.cc
 +++ b/src/libexpr/primops.cc
-@@ -709,6 +709,8 @@ struct CompareValues
+@@ -172,8 +172,14 @@ SourcePath EvalState::realisePath(const PosIdx pos, Value & v, std::optional<Sym
+         if (!context.empty() && path.accessor == rootFS) {
+             auto rewrites = realiseContext(context);
+             path = {path.accessor, CanonPath(rewriteStrings(path.path.abs(), rewrites))};
++            pnixNamed(path.path.abs(), nullptr, pos);
+         }
+-        return resolveSymlinks ? path.resolveSymlinks(*resolveSymlinks) : path;
++        if (!resolveSymlinks)
++            return path;
++        auto resolved = path.resolveSymlinks(*resolveSymlinks);
++        if (path.accessor == rootFS && !pnixSameSource(path.path.abs(), resolved.path.abs()))
++            pnixNamed(resolved.path.abs(), nullptr, pos);
++        return resolved;
+     } catch (Error & e) {
+         e.addTrace(positions[pos], "while realising the context of path '%s'", path);
+         throw;
+@@ -708,6 +714,8 @@ struct CompareValues
      EvalState & state;
      const PosIdx pos;
      const std::string_view errorCtx;
@@ -903,7 +1275,7 @@ index 19e59b3..f6c86e2 100644
  
      CompareValues(EvalState & state, const PosIdx pos, const std::string_view && errorCtx)
          : state(state)
-@@ -745,11 +747,15 @@ struct CompareValues
+@@ -744,11 +752,15 @@ struct CompareValues
              case nFloat:
                  return v1->fpoint() < v2->fpoint();
              case nString:
@@ -919,7 +1291,7 @@ index 19e59b3..f6c86e2 100644
                  return v1->pathStrView() < v2->pathStrView();
              case nList:
                  // Lexicographic comparison
-@@ -819,6 +825,8 @@ static void prim_genericClosure(EvalState & state, const PosIdx pos, Value ** ar
+@@ -818,6 +830,8 @@ static void prim_genericClosure(EvalState & state, const PosIdx pos, Value ** ar
      ValueList res;
      // Track which element each key came from
      auto cmp = CompareValues(state, noPos, "");
@@ -928,7 +1300,7 @@ index 19e59b3..f6c86e2 100644
      std::map<Value *, Value *, decltype(cmp)> keyToElem(cmp);
      while (!workSet.empty()) {
          Value * e = **workSet.begin();
-@@ -1297,6 +1305,10 @@ static void prim_pnixShare(EvalState & state, const PosIdx pos, Value ** args, V
+@@ -1296,6 +1310,10 @@ static void prim_pnixShare(EvalState & state, const PosIdx pos, Value ** args, V
          v = *args[1];
          return;
      }
@@ -939,26 +1311,101 @@ index 19e59b3..f6c86e2 100644
      Value * shared = nullptr;
      state.sharedValues->try_emplace_and_cvisit(
          *key,
-@@ -1401,6 +1413,10 @@ static void prim_pnixInputUse(EvalState & state, const PosIdx pos, Value ** args
-     NixStringContext context;
-     auto event = state.forceString(
-         *args[0], context, pos, "while evaluating the first argument passed to builtins.__pnixInputUse");
+@@ -1395,6 +1413,75 @@ static RegisterPrimOp primop_pnixIdentity({
+     .impl = prim_pnixIdentity,
+ });
+ 
++static void prim_pnixInputUse(EvalState & state, const PosIdx pos, Value ** args, Value & v)
++{
++    NixStringContext context;
++    auto event = state.forceString(
++        *args[0], context, pos, "while evaluating the first argument passed to builtins.__pnixInputUse");
 +    if (state.pnixReads->enabled) {
 +        std::lock_guard lock(state.pnixReads->mutex);
 +        state.pnixReads->used.emplace(event);
 +    }
-     auto set = pnixdeps::enabled ? pnixdeps::event(event) : 0;
-     EvalState::evalContext.pnixDeps = pnixdeps::unite(EvalState::evalContext.pnixDeps, set);
-     state.forceValue(*args[1], pos);
-@@ -2108,6 +2124,7 @@ static void derivationStrictInternal(
++    state.forceValue(*args[1], pos);
++    v = *args[1];
++    /* A fresh evaluation fetches the input here, and may read it then. */
++    if (state.pnixReads->enabled && v.type() == nAttrs)
++        if (auto outPath = v.attrs()->get(state.s.outPath)) {
++            NixStringContext source;
++            state.forceString(*outPath->value, source, pos, "while evaluating the path of a flake input");
++            state.pnixAllow(source);
++        }
++}
++
++static RegisterPrimOp primop_pnixInputUse({
++    .name = "__pnixInputUse",
++    .args = {"event", "input"},
++    .doc = R"(
++      Return *input*, the result of a flake input, depending on *event*:
++      the input's lock file node and the digest of its share key, which a
++      later revision checks against its own lock file.
++    )",
++    .impl = prim_pnixInputUse,
++});
++
++static void prim_pnixMeta(EvalState & state, const PosIdx pos, Value ** args, Value & v)
++{
++    if (state.pnixReads->enabled) {
++        NixStringContext context;
++        auto source = state.forceString(*args[0], context, pos, "while evaluating the first argument passed to builtins.pnixMeta");
++        if (auto log = state.pnixReadLog(source))
++            log->noteMeta();
++    }
++    state.forceValue(*args[1], pos);
++    v = *args[1];
++}
++
++static RegisterPrimOp primop_pnixMeta({
++    .name = "__pnixMeta",
++    .args = {"source", "value"},
++    .doc = R"(
++      Return *value*, noting that metadata of the source mounted at *source*
++      was used. A resident evaluator then reuses an answer for a later
++      revision of that source only when the metadata is unchanged.
++    )",
++    .impl = prim_pnixMeta,
++});
++
++static void prim_pnixRecordingReads(EvalState & state, const PosIdx pos, Value ** args, Value & v)
++{
++    v.mkBool(state.pnixReads->enabled);
++}
++
++static RegisterPrimOp primop_pnixRecordingReads({
++    .name = "__pnixRecordingReads",
++    .args = {"_"},
++    .doc = R"(
++      Whether this evaluator records what evaluations read from local
++      sources (see `builtins.pnixMeta`).
++    )",
++    .impl = prim_pnixRecordingReads,
++});
++
+ static void prim_seq(EvalState & state, const PosIdx pos, Value ** args, Value & v)
+ {
+     state.forceValue(*args[0], pos);
+@@ -2046,6 +2133,17 @@ static void derivationStrictInternal(
         writer handles read-only mode (in which case nothing is written,
         which users commonly rely on to speed up evaluation in contexts
         where they don't actually want to build anything). */
 +    state.pnixObserve(drvName);
-     if (auto targets = state.pnixMentionTargets(); !targets.empty()) {
-         EvalState::pnixNoteMention(targets, drv.builder);
-         for (auto & arg : drv.args)
-@@ -2990,6 +3007,7 @@ static void prim_toFile(EvalState & state, const PosIdx pos, Value ** args, Valu
++    if (auto targets = state.pnixMentionTargets(); !targets.empty()) {
++        EvalState::pnixNoteMention(targets, drv.builder);
++        for (auto & arg : drv.args)
++            EvalState::pnixNoteMention(targets, arg);
++        for (auto & [name, value] : drv.env)
++            EvalState::pnixNoteMention(targets, value);
++        if (drv.structuredAttrs)
++            EvalState::pnixNoteMention(targets, drv.structuredAttrs->structuredAttrs.dump());
++    }
++
+     auto drvPath = state.store->writeDerivation(*state.asyncPathWriter, drv, state.repair, provenance);
+     auto drvPathS = state.store->printStorePath(drvPath);
+ 
+@@ -2918,14 +3016,17 @@ static void prim_toFile(EvalState & state, const PosIdx pos, Value ** args, Valu
      auto name = state.forceStringNoCtx(*args[0], pos, "while evaluating the first argument passed to builtins.toFile");
      std::string contents(
          state.forceString(*args[1], context, pos, "while evaluating the second argument passed to builtins.toFile"));
@@ -966,7 +1413,27 @@ index 19e59b3..f6c86e2 100644
  
      StorePathSet refs;
      StringMap rewrites;
-@@ -3142,6 +3160,8 @@ static void addPath(
+ 
+     for (auto c : context) {
+-        if (auto p = std::get_if<NixStringContextElem::Opaque>(&c.raw))
++        if (auto p = std::get_if<NixStringContextElem::Opaque>(&c.raw)) {
++            if (auto log = state.pnixReadLog(state.store->printStorePath(p->path)))
++                log->noteWhole();
+             refs.insert(p->path);
+-        else if (auto p = std::get_if<NixStringContextElem::Path>(&c.raw)) {
++        } else if (auto p = std::get_if<NixStringContextElem::Path>(&c.raw)) {
+             if (contents.find(p->storePath.to_string()) != contents.npos) {
+                 auto devirtualized = state.devirtualize(p->storePath, &rewrites);
+                 warn(
+@@ -2946,6 +3047,7 @@ static void prim_toFile(EvalState & state, const PosIdx pos, Value ** args, Valu
+     }
+ 
+     contents = rewriteStrings(contents, rewrites);
++    EvalState::pnixNoteMention(state.pnixMentionTargets(), contents);
+ 
+     /* Write the file asynchronously. The writer skips paths it has
+        already written during this evaluation and handles read-only
+@@ -3067,6 +3169,8 @@ static void addPath(
      Value & v,
      const NixStringContext & context)
  {
@@ -975,7 +1442,7 @@ index 19e59b3..f6c86e2 100644
      try {
          StorePathSet refs;
  
-@@ -3644,6 +3664,7 @@ static void prim_listToAttrs(EvalState & state, const PosIdx pos, Value ** args,
+@@ -3569,6 +3673,7 @@ static void prim_listToAttrs(EvalState & state, const PosIdx pos, Value ** args,
              *j->value,
              j->pos,
              "while evaluating the `name` attribute of an element of the list passed to builtins.listToAttrs");
@@ -983,7 +1450,7 @@ index 19e59b3..f6c86e2 100644
          auto sym = state.symbols.create(name);
  
          // (ab)use Attr to store a Value * * instead of a Value *, so that we can stabilize the sort using the Value * *
-@@ -4677,6 +4698,7 @@ static void prim_groupBy(EvalState & state, const PosIdx pos, Value ** args, Val
+@@ -4602,6 +4707,7 @@ static void prim_groupBy(EvalState & state, const PosIdx pos, Value ** args, Val
          state.callFunction(*args[0], *vElem, res, pos);
          auto name = state.forceStringNoCtx(
              res, pos, "while evaluating the return value of the grouping function passed to builtins.groupBy");
@@ -991,7 +1458,7 @@ index 19e59b3..f6c86e2 100644
          items.push_back({state.symbols.create(name), vElem});
      }
  
-@@ -5000,6 +5022,8 @@ static RegisterPrimOp primop_toString({
+@@ -4925,6 +5031,8 @@ static RegisterPrimOp primop_toString({
  static void prim_substring(EvalState & state, const PosIdx pos, Value ** args, Value & v)
  {
      using NixUInt = std::make_unsigned_t<NixInt::Inner>;
@@ -1000,7 +1467,7 @@ index 19e59b3..f6c86e2 100644
      NixInt::Inner start =
          state
              .forceInt(
-@@ -5039,6 +5063,15 @@ static void prim_substring(EvalState & state, const PosIdx pos, Value ** args, V
+@@ -4964,6 +5072,15 @@ static void prim_substring(EvalState & state, const PosIdx pos, Value ** args, V
      auto s = state.coerceToString(
          pos, *args[2], context, "while evaluating the third argument (the string) passed to builtins.substring");
  
@@ -1016,7 +1483,7 @@ index 19e59b3..f6c86e2 100644
      v.mkString(NixUInt(start) >= s->size() ? "" : s->substr(start, _len), context, state.mem);
  }
  
-@@ -5272,6 +5305,7 @@ static void prim_replaceStrings(EvalState & state, const PosIdx pos, Value ** ar
+@@ -5197,6 +5314,7 @@ static void prim_replaceStrings(EvalState & state, const PosIdx pos, Value ** ar
      NixStringContext context;
      auto s = state.forceString(
          *args[2], context, pos, "while evaluating the third argument passed to builtins.replaceStrings");
@@ -1024,6 +1491,18 @@ index 19e59b3..f6c86e2 100644
  
      std::string res;
      // Loops one past last character to handle the case where 'from' contains an empty string.
+diff --git a/src/libexpr/primops/context.cc b/src/libexpr/primops/context.cc
+index 3410a4b..24fbfd5 100644
+--- a/src/libexpr/primops/context.cc
++++ b/src/libexpr/primops/context.cc
+@@ -291,6 +291,7 @@ static void prim_appendContext(EvalState & state, const PosIdx pos, Value ** arg
+         const auto & name = state.symbols[i.name];
+         if (!state.store->isStorePath(name))
+             state.error<EvalError>("context key '%s' is not a store path", name).atPos(i.pos).debugThrow();
++        state.pnixNamed(name, nullptr, i.pos);
+         auto namePath = state.store->parseStorePath(name);
+         if (!settings.readOnlyMode) {
+             /* The path may be a derivation that is still being written asynchronously. */
 diff --git a/src/libexpr/primops/regex.cc b/src/libexpr/primops/regex.cc
 index a8309dd..032500c 100644
 --- a/src/libexpr/primops/regex.cc
@@ -1169,41 +1648,126 @@ index a8309dd..032500c 100644
          }
  
          assert(idx == 2 * len + 1);
+diff --git a/src/libfetchers/fetch-to-store.cc b/src/libfetchers/fetch-to-store.cc
+index 07938d1..e67830f 100644
+--- a/src/libfetchers/fetch-to-store.cc
++++ b/src/libfetchers/fetch-to-store.cc
+@@ -57,8 +57,9 @@ std::pair<StorePath, Hash> fetchToStore2(
+     RepairFlag repair)
+ {
+     auto srcToStoreKey = std::make_tuple(path.accessor->number, path.path, method.raw, std::string(name));
++    bool cached = !filter && !(settings.pnixUncached && settings.pnixUncached(path));
+ 
+-    if (!filter) {
++    if (cached) {
+         auto dstPathCached = getConcurrent(settings.srcToStore->cache, srcToStoreKey);
+         if (dstPathCached && (mode == FetchMode::DryRun || std::get<2>(*dstPathCached) == FetchMode::Copy))
+             return std::make_pair(std::get<0>(*dstPathCached), std::get<1>(*dstPathCached));
+@@ -66,8 +67,8 @@ std::pair<StorePath, Hash> fetchToStore2(
+ 
+     std::optional<fetchers::Cache::Key> cacheKey;
+ 
+-    auto [subpath, fingerprint] = filter ? std::pair<CanonPath, std::optional<std::string>>{path.path, std::nullopt}
+-                                         : path.accessor->getFingerprint(path.path);
++    auto [subpath, fingerprint] = !cached ? std::pair<CanonPath, std::optional<std::string>>{path.path, std::nullopt}
++                                          : path.accessor->getFingerprint(path.path);
+ 
+     if (fingerprint) {
+         cacheKey = makeSourcePathToHashCacheKey(*fingerprint, method, subpath);
+@@ -94,7 +95,7 @@ std::pair<StorePath, Hash> fetchToStore2(
+         }
+     } else {
+         static auto barf = getEnv("_NIX_TEST_BARF_ON_UNCACHEABLE").value_or("") == "1";
+-        if (barf && !filter && !(path.to_string().starts_with("/") || path.to_string().starts_with("«path:/")))
++        if (barf && cached && !(path.to_string().starts_with("/") || path.to_string().starts_with("«path:/")))
+             throw Error("source path '%s' is uncacheable (filter=%d)", path, (bool) filter);
+         debug("source path '%s' is uncacheable", path);
+     }
+@@ -146,7 +147,7 @@ std::pair<StorePath, Hash> fetchToStore2(
+     if (cacheKey)
+         settings.getCache()->upsert(*cacheKey, {{"hash", hash.to_string(HashFormat::SRI, true)}});
+ 
+-    if (!filter)
++    if (cached)
+         settings.srcToStore->cache.insert_or_assign(srcToStoreKey, std::make_tuple(storePath, hash, mode));
+ 
+     return {storePath, hash};
+diff --git a/src/libfetchers/include/nix/fetchers/fetch-settings.hh b/src/libfetchers/include/nix/fetchers/fetch-settings.hh
+index 7413e77..ed74b82 100644
+--- a/src/libfetchers/include/nix/fetchers/fetch-settings.hh
++++ b/src/libfetchers/include/nix/fetchers/fetch-settings.hh
+@@ -5,7 +5,9 @@
+ #include "nix/util/configuration.hh"
+ #include "nix/util/ref.hh"
+ #include "nix/util/sync.hh"
++#include "nix/util/source-path.hh"
+ 
++#include <functional>
+ #include <map>
+ #include <limits>
+ 
+@@ -165,6 +167,13 @@ struct Settings : public Config
+ 
+     const ref<SrcToStore> srcToStore = createSrcToStore();
+ 
++    /**
++     * pnix: the paths fetchToStore() copies without its caches, because a
++     * resident evaluator records what reading them depends on (a cache hit
++     * reads nothing) and their source changes between its requests.
++     */
++    mutable std::function<bool(const SourcePath &)> pnixUncached;
++
+ 
+ private:
+     void anchor() override;
+diff --git a/src/libflake-c/meson.build b/src/libflake-c/meson.build
+index b1067a5..9bdad1f 100644
+--- a/src/libflake-c/meson.build
++++ b/src/libflake-c/meson.build
+@@ -22,6 +22,7 @@ deps_private_maybe_subproject = [
+   dependency('nix-fetchers'),
+   dependency('nix-expr'),
+   dependency('nix-flake'),
++  dependency('nix-cmd'),
+ ]
+ deps_public_maybe_subproject = [
+   dependency('nix-util-c'),
 diff --git a/src/libflake-c/nix_api_flake.cc b/src/libflake-c/nix_api_flake.cc
-index c2fc99b..5356321 100644
+index f6a81a2..0b1750d 100644
 --- a/src/libflake-c/nix_api_flake.cc
 +++ b/src/libflake-c/nix_api_flake.cc
-@@ -27,57 +27,67 @@
+@@ -9,6 +9,87 @@
+ #include "nix_api_fetchers.h"
  
- namespace {
- 
--struct PnixNode
--{
--    std::optional<nix::fetchers::Input> input;
--    nlohmann::json attrs;
--    bool locked = false;
--    bool local = false;
--    /** The digest of the node's share key, if it has one. */
--    std::optional<std::string> share;
--};
+ #include "nix/flake/flake.hh"
++#include "nix/cmd/pnix.hh"
++#include "nix/expr/eval.hh"
++#include "nix/expr/nixexpr.hh"
++#include <map>
++#include <set>
++#include "nix/fetchers/attrs.hh"
++#include "nix/fetchers/fetch-to-store.hh"
++#include "nix/fetchers/input-cache.hh"
++#include "nix/fetchers/registry.hh"
++#include "nix/util/mounted-source-accessor.hh"
++#include "nix/util/hash.hh"
++#include "nix/store/store-api.hh"
++
++#include <nlohmann/json.hpp>
++
++namespace {
++
 +/** What JSON calls the parts of an answer's record. */
 +using nlohmann::json;
- 
- /**
-- * The lock file of a locked flake without the nodes' locked and original
-- * references (its shape), and each node's input.
++
++/**
 + * What the lock file says about a flake: its shape, and what identifies the
 + * content of each input. `key` is the digest of an input's share key, which
 + * says everything its result is computed from; the other inputs (overridden
 + * ones, those in a source of another) are their references.
-  */
--std::pair<nlohmann::json, std::map<std::string, PnixNode>>
--pnixGraph(const nix::fetchers::Settings & settings, const nix::flake::LockedFlake & lockedFlake)
++ */
 +struct PnixLock
- {
--    auto json = lockedFlake.lockFile.toJSON().first;
--    std::map<std::string, PnixNode> nodes;
--    auto root = json.at("root").get<std::string>();
++{
 +    json structure = json::object();
 +    std::map<std::string, std::string> shared;
 +    json others = json::object();
@@ -1216,25 +1780,7 @@ index c2fc99b..5356321 100644
 +    PnixLock out;
 +    out.structure = lockedFlake.lockFile.toJSON().first;
 +    auto root = out.structure.at("root").get<std::string>();
-     auto shareKeys = nix::flake::pnixShareKeys(lockedFlake);
--    for (auto & [key, node] : json.at("nodes").items()) {
--        PnixNode n;
--        if (auto i = shareKeys.find(key); i != shareKeys.end() && i->second)
--            n.share = nix::hashString(nix::HashAlgorithm::SHA256, *i->second).to_string(nix::HashFormat::Base16, false);
--        bool buildTime = node.value("buildTime", false);
--        if (key == root) {
--            n.input = lockedFlake.flake.lockedRef.input;
--            n.attrs = nix::fetchers::attrsToJSON(n.input->toAttrs());
--        } else if (node.contains("locked")) {
--            n.attrs = node.at("locked");
--            try {
--                n.input = nix::fetchers::Input::fromAttrs(settings, nix::fetchers::jsonToAttrs(n.attrs));
--            } catch (nix::Error &) {
--            }
--        }
--        if (n.input) {
--            n.locked = n.input->isLocked(settings);
--            n.local = !buildTime && nix::EvalState::pnixInputKey(*n.input).has_value();
++    auto shareKeys = nix::flake::pnixShareKeys(lockedFlake);
 +    bool inOthers = false;
 +    for (auto & [name, node] : out.structure.at("nodes").items())
 +        /* A source inside another input's: that one's tree is used without
@@ -1255,21 +1801,16 @@ index c2fc99b..5356321 100644
 +            if (!relative && !(locked.is_object() && (locked.contains("narHash") || locked.contains("rev"))))
 +                out.unknown = "nothing identifies the content of input " + name;
 +            out.others[name] = std::move(locked);
-         }
-         node.erase("locked");
-         node.erase("original");
--        nodes.emplace(key, std::move(n));
-     }
--    return {std::move(json), std::move(nodes)};
++        }
++        node.erase("locked");
++        node.erase("original");
++    }
 +    return out;
- }
- 
--std::string pnixWholeDigest(nix::EvalState & state, const nix::fetchers::Settings & settings, nix::ref<nix::SourceAccessor> accessor, std::string_view name)
++}
++
 +/** The path of the flake's `flake.nix` in its source, as reads name it. */
 +std::string pnixFlakeFile(const nix::EvalState & state, const nix::flake::LockedFlake & lockedFlake)
- {
--    return state.store->printStorePath(
--        nix::fetchToStore(settings, *state.store, nix::SourcePath{accessor}, nix::FetchMode::DryRun, name));
++{
 +    return "F:" + nix::CanonPath("/" + lockedFlake.flake.lockedRef.subdir + "/flake.nix").abs();
 +}
 +
@@ -1277,132 +1818,53 @@ index c2fc99b..5356321 100644
 +nix::StorePath pnixRootPath(const nix::EvalState & state, const nix::flake::LockedFlake & lockedFlake)
 +{
 +    return state.store->toStorePath(lockedFlake.flake.path.path.abs()).first;
- }
++}
++
++} // namespace
  
- } // namespace
-@@ -305,105 +315,22 @@ nix_err nix_locked_flake_get_fingerprint(
+ extern "C" {
+ 
+@@ -184,7 +265,10 @@ nix_locked_flake * nix_flake_lock(
+ {
+     nix_clear_err(context);
+     try {
+-        eval_state->state.resetFileCache();
++        if (eval_state->state.pnixReads->enabled)
++            eval_state->state.pnixResetChangingFiles();
++        else
++            eval_state->state.resetFileCache();
+         auto lockedFlake = nix::make_ref<nix::flake::LockedFlake>(nix::flake::lockFlake(
+             *flakeSettings->settings, eval_state->state, *flakeReference->flakeRef, *flags->lockFlags));
+         return new nix_locked_flake{lockedFlake};
+@@ -223,7 +307,161 @@ nix_err nix_locked_flake_get_fingerprint(
              lockedFlake->lockedFlake->getFingerprint(*evalState->state.store, *fetchSettings->settings);
          if (!fingerprint)
              return nix_set_err_msg(context, NIX_ERR_KEY, "the flake has no fingerprint");
 -        return call_nix_get_string_callback(fingerprint->to_string(nix::HashFormat::Base16, false), callback, user_data);
--    }
--    NIXC_CATCH_ERRS
--}
--
--static nix_err pnixDeps(
--    nix_c_context * context,
--    nix_fetchers_settings * fetchSettings,
--    EvalState * evalState,
--    nix_locked_flake * lockedFlake,
--    const std::set<std::string> * only,
--    nix_get_string_callback callback,
--    void * user_data)
--{
--    nix_clear_err(context);
--    try {
--        auto & state = evalState->state;
--        auto & settings = *fetchSettings->settings;
--        auto [structure, nodes] = pnixGraph(settings, *lockedFlake->lockedFlake);
--        auto rootKey = nix::EvalState::pnixInputKey(lockedFlake->lockedFlake->flake.lockedRef.input);
--        auto out = nlohmann::json::object();
--        for (auto & [key, node] : nodes) {
--            /* A shared input is a dependency only if the answer used its
--               result, which carries its event (callFlake). */
--            if (only && rootKey && node.share && !node.local) {
--                if (!only->contains(*rootKey + "\x1fI\x1f" + key + "\x1f" + *node.share))
--                    continue;
--                out[key] = nlohmann::json{{"share", *node.share}};
--                continue;
--            }
--            auto reads = nlohmann::json::object();
--            auto regions = nlohmann::json::object();
--            bool whole = false, meta = false;
--            std::shared_ptr<nix::SourceAccessor> source;
--            std::string name, wholePath;
--            if (node.local)
--                if (auto inputKey = nix::EvalState::pnixInputKey(*node.input)) {
--                    /* The source mounted now for this checkout; events name
--                       the checkout, so earlier revisions' logs are not
--                       needed. */
--                    std::shared_ptr<nix::EvalState::PnixReadLog> log;
--                    {
--                        std::lock_guard lock(state.pnixReads->mutex);
--                        if (auto i = state.pnixReads->current.find(*inputKey); i != state.pnixReads->current.end())
--                            log = i->second;
--                    }
--                    if (log && only) {
--                        auto events = [&](const std::string & kind, auto && f) {
--                            auto prefix = *inputKey + "\x1f" + kind + "\x1f";
--                            for (auto i = only->lower_bound(prefix); i != only->end() && i->starts_with(prefix); ++i)
--                                f(i->substr(prefix.size()));
--                        };
--                        events("E", [&](const std::string & rest) {
--                            auto cut = rest.rfind('\x1f');
--                            regions[rest.substr(0, cut)] = rest.substr(cut + 1);
--                        });
--                        events("R", [&](const std::string & rest) {
--                            auto cut = rest.find('\x1f');
--                            reads[rest.substr(0, cut)] = rest.substr(cut + 1);
--                        });
--                        whole = only->contains(*inputKey + "\x1fW");
--                        meta = only->contains(*inputKey + "\x1fM");
--                    } else if (log) {
--                        std::lock_guard lock(log->mutex);
--                        for (auto & [k, d] : log->reads)
--                            reads[k] = d;
--                        whole = log->whole;
--                        meta = log->meta;
--                    }
--                    if (log && whole) {
--                        source = log->source;
--                        name = log->name;
--                        wholePath = log->storePath;
--                    }
--                }
--            auto entry = nlohmann::json{
--                {"attrs", node.attrs},
--                {"locked", node.locked},
--                {"local", node.local},
--                {"meta", meta},
--                {"reads", std::move(reads)},
--            };
--            if (!regions.empty())
--                entry["regions"] = std::move(regions);
--            if (whole)
--                /* Mounted from the store, the source's store path is its
--                   digest; lazy trees mount at a random path. */
--                entry["whole"] = !source ? ""
--                                 : !state.settings.lazyTrees && !wholePath.empty()
--                                     ? wholePath
--                                     : pnixWholeDigest(state, settings, nix::ref(source), name);
--            out[key] = std::move(entry);
--        }
--        return call_nix_get_string_callback(
--            nlohmann::json{{"structure", structure}, {"nodes", out}}.dump(), callback, user_data);
 +        auto text = fingerprint->to_string(nix::HashFormat::Base16, false);
 +        /* That of a working tree is computed from its files, which can
 +           change until they are copied to the store: the copy counts. */
 +        if (!evalState->state.settings.lazyTrees)
 +            text += "-" + std::string(pnixRootPath(evalState->state, *lockedFlake->lockedFlake).hashPart());
 +        return call_nix_get_string_callback(text, callback, user_data);
-     }
-     NIXC_CATCH_ERRS
- }
- 
++    }
++    NIXC_CATCH_ERRS
++}
++
 +/* An answer's record is {structure, shared, others, names, reads, whole?,
 +   meta?}. The first three are the lock file's (PnixLock), `shared` limited
 +   to what was used. `names` are those of the flake's metadata: whether there
 +   is a `rev` can be asked without using it. `reads` are what was read from
 +   the flake's source, by digest; `whole` is its store path, when the answer
 +   depends on all of it, and `meta` its metadata, when any was used. */
- nix_err nix_locked_flake_pnix_deps(
-     nix_c_context * context,
-     nix_fetchers_settings * fetchSettings,
-@@ -412,28 +339,75 @@ nix_err nix_locked_flake_pnix_deps(
-     nix_get_string_callback callback,
-     void * user_data)
- {
--    return pnixDeps(context, fetchSettings, evalState, lockedFlake, nullptr, callback, user_data);
++nix_err nix_locked_flake_pnix_deps(
++    nix_c_context * context,
++    nix_fetchers_settings * fetchSettings,
++    EvalState * evalState,
++    nix_locked_flake * lockedFlake,
++    nix_get_string_callback callback,
++    void * user_data)
++{
 +    nix_clear_err(context);
 +    try {
 +        auto & state = evalState->state;
@@ -1413,8 +1875,6 @@ index c2fc99b..5356321 100644
 +            refuse(lock.unknown);
 +        if (state.settings.lazyTrees)
 +            refuse("trees are lazy");
-+        if (nix::pnixdeps::keepValues)
-+            refuse("values of other revisions were taken, whose reads are not recorded");
 +        auto rootKey = nix::EvalState::pnixInputKey(flake.flake.lockedRef.input);
 +        auto rootPath = state.store->printStorePath(pnixRootPath(state, flake));
 +        std::shared_ptr<nix::EvalState::PnixReadLog> log;
@@ -1455,142 +1915,59 @@ index c2fc99b..5356321 100644
 +        return call_nix_get_string_callback(out.dump(), callback, user_data);
 +    }
 +    NIXC_CATCH_ERRS
- }
- 
--nix_err nix_locked_flake_pnix_deps_of(
--    nix_c_context * context,
--    nix_fetchers_settings * fetchSettings,
--    EvalState * evalState,
--    nix_locked_flake * lockedFlake,
--    uint32_t set,
--    nix_get_string_callback callback,
--    void * user_data)
++}
++
 +nix_err nix_locked_flake_pnix_ref(
 +    nix_c_context * context, nix_locked_flake * lockedFlake, nix_get_string_callback callback, void * user_data)
- {
--    if (!nix::pnixdeps::enabled)
--        return pnixDeps(context, fetchSettings, evalState, lockedFlake, nullptr, callback, user_data);
--    auto events = nix::pnixdeps::events(set);
--    std::set<std::string> only(events.begin(), events.end());
--    return pnixDeps(context, fetchSettings, evalState, lockedFlake, &only, callback, user_data);
++{
 +    nix_clear_err(context);
 +    try {
 +        return call_nix_get_string_callback(
 +            lockedFlake->lockedFlake->flake.lockedRef.to_string(), callback, user_data);
 +    }
 +    NIXC_CATCH_ERRS
- }
- 
- nix_err nix_pnix_serve(
-     nix_c_context * context,
-     EvalState * evalState,
++}
++
++nix_err nix_pnix_serve(
++    nix_c_context * context,
++    EvalState * evalState,
 +    nix_locked_flake * lockedFlake,
-     const char * request,
-     nix_get_string_callback callback,
-     void * user_data)
-@@ -445,7 +419,12 @@ nix_err nix_pnix_serve(
-         if (nix::pnixdeps::keepValues)
-             nix::pnixdeps::newRequest();
-         return call_nix_get_string_callback(
--            nix::pnix::serve(nix::ref<nix::EvalState>(evalState->ownedState), request), callback, user_data);
++    const char * request,
++    nix_get_string_callback callback,
++    void * user_data)
++{
++    nix_clear_err(context);
++    try {
++        if (!evalState->ownedState)
++            throw nix::Error("the evaluator's state is not owned by the C API");
++        return call_nix_get_string_callback(
 +            nix::pnix::serve(
 +                nix::ref<nix::EvalState>(evalState->ownedState),
 +                request,
 +                pnixRootPath(evalState->state, *lockedFlake->lockedFlake)),
 +            callback,
 +            user_data);
-     }
-     NIXC_CATCH_ERRS
- }
-@@ -462,87 +441,37 @@ nix_err nix_locked_flake_pnix_deps_hold(
-     try {
-         *holds = false;
-         auto & state = evalState->state;
--        auto & settings = *fetchSettings->settings;
--        auto old = nlohmann::json::parse(deps);
--        auto [structure, nodes] = pnixGraph(settings, *lockedFlake->lockedFlake);
--        if (structure != old.at("structure"))
++    }
++    NIXC_CATCH_ERRS
++}
++
++nix_err nix_locked_flake_pnix_deps_hold(
++    nix_c_context * context,
++    nix_fetchers_settings * fetchSettings,
++    EvalState * evalState,
++    nix_locked_flake * lockedFlake,
++    const char * deps,
++    bool * holds)
++{
++    nix_clear_err(context);
++    try {
++        *holds = false;
++        auto & state = evalState->state;
 +        auto & flake = *lockedFlake->lockedFlake;
 +        auto no = [&](const std::string & why) {
 +            if (getenv("PNIX_DEPS_DEBUG"))
 +                std::fprintf(stderr, "pnix-deps: no longer holds: %s\n", why.c_str());
-             return NIX_OK;
--        auto rootKey = structure.at("root").get<std::string>();
--        for (auto & [key, o] : old.at("nodes").items()) {
--            auto n = nodes.find(key);
--            if (n == nodes.end())
--                return NIX_OK;
--            if (o.contains("share")) {
--                if (n->second.share != o.at("share").get<std::string>())
--                    return NIX_OK;
--                continue;
--            }
--            bool sameAttrs = o.at("attrs") == n->second.attrs;
--            if (sameAttrs && o.at("locked").get<bool>())
--                continue;
--            if (!o.at("local").get<bool>() || !n->second.local)
--                return NIX_OK;
--            if (o.at("meta").get<bool>() && !sameAttrs)
--                return NIX_OK;
--            auto & reads = o.at("reads");
--            if (reads.empty() && !o.contains("whole") && !o.contains("regions"))
--                continue;
--            std::shared_ptr<nix::SourceAccessor> accessor;
--            if (key == rootKey) {
--                auto & path = lockedFlake->lockedFlake->flake.path;
--                if (auto storePath = state.store->maybeToStorePath(path.path))
--                    accessor = state.storeFS->getMount(nix::CanonPath(state.store->printStorePath(storePath->first)));
--            } else
--                accessor = state.inputCache
--                               ->getAccessor(settings, *state.store, *n->second.input, nix::fetchers::UseRegistries::No)
--                               .accessor.get_ptr();
--            if (!accessor)
--                return NIX_OK;
--            if (o.contains("whole") && key != rootKey && o.at("attrs").contains("narHash")
--                && n->second.attrs.contains("narHash")) {
--                /* The NAR hash of the locked source decides without hashing
--                   the tree again. */
--                if (o.at("attrs").at("narHash") != n->second.attrs.at("narHash"))
--                    return NIX_OK;
--                if (reads.empty() && !o.contains("regions"))
--                    continue;
--            } else if (o.contains("whole")) {
--                auto digest = o.at("whole").get<std::string>();
--                if (digest.empty()
--                    || pnixWholeDigest(state, settings, nix::ref(accessor), n->second.input->getName()) != digest)
--                    return NIX_OK;
--            }
--            for (auto & [k, d] : reads.items())
--                if (!nix::EvalState::pnixReadHolds(*accessor, k, d.get<std::string>())) {
--                    if (getenv("PNIX_DEPS_DEBUG"))
--                        std::fprintf(stderr, "pnix-deps: read %s %s no longer holds\n", key.c_str(), k.c_str());
--                    return NIX_OK;
--                }
--            if (o.contains("regions")) {
--                std::map<std::string, nix::Expr *> parsed;
--                for (auto & [k, d] : o.at("regions").items()) {
--                    auto cut = k.find('\x1f');
--                    auto file = k.substr(0, cut);
--                    auto place = k.substr(cut + 1);
--                    auto i = parsed.find(file);
--                    if (i == parsed.end()) {
--                        nix::Expr * e = nullptr;
--                        try {
--                            e = state.parseExprFromFile(nix::SourcePath{nix::ref(accessor), nix::CanonPath(file)});
--                        } catch (nix::Error &) {
--                        }
--                        i = parsed.emplace(file, e).first;
--                    }
--                    auto node = i->second ? nix::pnixdeps::findNode(state.symbols, i->second, place) : nullptr;
--                    if (!node || nix::pnixdeps::regionHash(state.symbols, state.positions, node) != d.get<std::string>()) {
--                        if (getenv("PNIX_DEPS_DEBUG"))
--                            std::fprintf(stderr, "pnix-deps: region %s %s no longer holds: %s\n", file.c_str(), place.c_str(),
--                                node ? nix::pnixdeps::regionText(state.symbols, state.positions, node).substr(0, 400).c_str() : "(no node)");
--                        return NIX_OK;
--                    }
--                }
--            }
--        }
++            return NIX_OK;
 +        };
 +        auto old = json::parse(deps);
 +        auto lock = pnixLock(*fetchSettings->settings, flake);
@@ -1617,116 +1994,358 @@ index c2fc99b..5356321 100644
 +        for (auto & [read, digest] : reads.items())
 +            if (!nix::EvalState::pnixReadHolds(*log->source, read, digest.get<std::string>()))
 +                return no("read " + read);
-         *holds = true;
-         return NIX_OK;
++        *holds = true;
++        return NIX_OK;
      }
+     NIXC_CATCH_ERRS
+ }
 diff --git a/src/libflake-c/nix_api_flake.h b/src/libflake-c/nix_api_flake.h
-index 2ec771f..9b26fae 100644
+index cb990ca..9b26fae 100644
 --- a/src/libflake-c/nix_api_flake.h
 +++ b/src/libflake-c/nix_api_flake.h
-@@ -262,16 +262,18 @@ nix_err nix_locked_flake_get_fingerprint(
+@@ -261,6 +261,68 @@ nix_err nix_locked_flake_get_fingerprint(
+     nix_get_string_callback callback,
      void * user_data);
  
- /**
-- * @brief Describes what the outputs of a locked flake were computed from.
++/**
 + * @brief Describes what the answer of the last nix_pnix_serve was computed
 + * from.
-  *
-- * Produces a JSON document: the shape of the lock file, and for every node
-- * its locked attributes and, for local sources (git checkouts and `path:`
-- * inputs), what evaluations in this state read from it. Reads are only
-- * recorded after nix_eval_state_pnix_record_reads.
++ *
 + * Produces a JSON document: the shape of the lock file, the inputs that were
 + * used, by a digest of all that determines them, and everything read from
 + * the flake's own source while the answer was computed. Fails when that
 + * cannot be said, in which case the answer must not be used for any other
 + * revision. Reads are only recorded after nix_eval_state_pnix_record_reads.
-  *
-  * @param[out] context Optional, stores error information
-  * @param[in] fetchSettings the fetcher settings the flake was locked with
-- * @param[in] evalState the evaluation state the outputs were evaluated in
++ *
++ * @param[out] context Optional, stores error information
++ * @param[in] fetchSettings the fetcher settings the flake was locked with
 + * @param[in] evalState the evaluation state that answered
-  * @param[in] lockedFlake the flake
-  * @param[in] callback called with the JSON document
-  * @param[in] user_data passed to the callback
-@@ -284,20 +286,9 @@ nix_err nix_locked_flake_pnix_deps(
-     nix_get_string_callback callback,
-     void * user_data);
- 
--/**
-- * @brief Like nix_locked_flake_pnix_deps, limited to what one dependency
-- * set (nix_pnix_deps_take) used: the reads, whole trees and metadata among
-- * its events. Without dependency sets, the same as
-- * nix_locked_flake_pnix_deps.
-- */
--nix_err nix_locked_flake_pnix_deps_of(
--    nix_c_context * context,
--    nix_fetchers_settings * fetchSettings,
--    EvalState * evalState,
--    nix_locked_flake * lockedFlake,
--    uint32_t set,
--    nix_get_string_callback callback,
--    void * user_data);
++ * @param[in] lockedFlake the flake
++ * @param[in] callback called with the JSON document
++ * @param[in] user_data passed to the callback
++ */
++nix_err nix_locked_flake_pnix_deps(
++    nix_c_context * context,
++    nix_fetchers_settings * fetchSettings,
++    EvalState * evalState,
++    nix_locked_flake * lockedFlake,
++    nix_get_string_callback callback,
++    void * user_data);
++
 +/** @brief The flake's locked reference, for an answer given for it. */
 +nix_err nix_locked_flake_pnix_ref(
 +    nix_c_context * context, nix_locked_flake * lockedFlake, nix_get_string_callback callback, void * user_data);
- 
- /**
-  * @brief Answer a request of pnix's commands about an installable with
-@@ -308,6 +299,7 @@ nix_err nix_locked_flake_pnix_deps_of(
- nix_err nix_pnix_serve(
-     nix_c_context * context,
-     EvalState * evalState,
++
++/**
++ * @brief Answer a request of pnix's commands about an installable with
++ * Nix's own code (InstallableFlake): the derivations it evaluates to, the
++ * program it runs, or its value when that is plain data. The answer is a
++ * JSON document with "ok" or "pass".
++ */
++nix_err nix_pnix_serve(
++    nix_c_context * context,
++    EvalState * evalState,
 +    nix_locked_flake * lockedFlake,
-     const char * request,
-     nix_get_string_callback callback,
-     void * user_data);
++    const char * request,
++    nix_get_string_callback callback,
++    void * user_data);
++
++/**
++ * @brief Whether everything an earlier result was computed from (as
++ * described by nix_locked_flake_pnix_deps) is the same in this locked flake.
++ *
++ * @param[out] context Optional, stores error information
++ * @param[in] fetchSettings the fetcher settings the flake was locked with
++ * @param[in] evalState the evaluation state
++ * @param[in] lockedFlake the flake
++ * @param[in] deps the JSON document nix_locked_flake_pnix_deps produced
++ * @param[out] holds set to true when the earlier result still holds
++ */
++nix_err nix_locked_flake_pnix_deps_hold(
++    nix_c_context * context,
++    nix_fetchers_settings * fetchSettings,
++    EvalState * evalState,
++    nix_locked_flake * lockedFlake,
++    const char * deps,
++    bool * holds);
++
+ /**
+  * @brief Reads a file within the flake.
+  * @note The callback borrows the string only for the duration of the call.
 diff --git a/src/libflake/call-flake.nix b/src/libflake/call-flake.nix
-index 0e3361e..ce8d574 100644
+index 689b74f..ce8d574 100644
 --- a/src/libflake/call-flake.nix
 +++ b/src/libflake/call-flake.nix
-@@ -49,12 +49,12 @@ let
-   # sources, every use of a source's metadata (rev, lastModified, ...) is
-   # noted too: an answer that used it does not carry over to a revision with
-   # other metadata. Otherwise the metadata is passed through untouched.
--  recordingReads = (builtins.__pnixRecordingReads or (_: false)) null;
+@@ -10,6 +10,12 @@ lockFileStr:
+ # unlocked trees.
+ overrides:
+ 
++# From callFlake: `shareKeys`, by node, a key that determines the node's
++# result completely, or null; and `events`, by node, the event a resident
++# evaluator gives a shared input's result, so that what used the input
++# depends on its key.
++pnix:
++
+ let
+   inherit (builtins) mapAttrs;
+ 
+@@ -39,38 +45,24 @@ let
+   # Plain Nix does not have it, and nothing is shared.
+   share = builtins.pnixShare or (_: value: value);
+ 
++  # While a resident evaluator records what evaluations read from local
++  # sources, every use of a source's metadata (rev, lastModified, ...) is
++  # noted too: an answer that used it does not carry over to a revision with
++  # other metadata. Otherwise the metadata is passed through untouched.
 +  recordingReads = (builtins.pnixRecordingReads or (_: false)) null;
-   exposeInfo =
-     sourceInfo:
-     if recordingReads then
-       mapAttrs (
--        name: value: if name == "outPath" then value else builtins.__pnixMeta sourceInfo.outPath value
++  exposeInfo =
++    sourceInfo:
++    if recordingReads then
++      mapAttrs (
 +        name: value: if name == "outPath" then value else builtins.pnixMeta sourceInfo.outPath value
-       ) sourceInfo
-     else
-       sourceInfo;
++      ) sourceInfo
++    else
++      sourceInfo;
++
+   isRelativeNode =
+     node: node.locked.type or null == "path" && builtins.substring 0 1 node.locked.path != "/";
+ 
+-  # A key that determines a node's result completely: its locked attributes
+-  # and the keys of the nodes its inputs resolve to. Nodes whose result also
+-  # depends on something else have none: the root, overridden nodes, nodes
+-  # relative to their parent, and build-time inputs.
+-  shareKeys = mapAttrs (
+-    key: node:
+-    if
+-      key == lockFile.root
+-      || overrides ? ${key}
+-      || !(node ? locked)
+-      || isRelativeNode node
+-      || node.buildTime or false
+-    then
+-      null
+-    else
+-      let
+-        inputKeys = mapAttrs (inputName: inputSpec: shareKeys.${resolveInput inputSpec}) (
+-          node.inputs or { }
+-        );
+-      in
+-      if builtins.any (inputKey: inputKey == null) (builtins.attrValues inputKeys) then
+-        null
+-      else
+-        builtins.toJSON {
+-          inherit (node) locked;
+-          flake = node.flake or true;
+-          inputs = inputKeys;
+-        }
+-  ) lockFile.nodes;
++  inherit (pnix) shareKeys;
+ 
+   allNodes = mapAttrs (
+     key: node:
+@@ -108,6 +100,8 @@ let
+         else
+           sourceInfo.outPath + (if subdir == "" then "" else "/" + subdir);
+ 
++      exposedInfo = if node.buildTime or false then sourceInfo else exposeInfo sourceInfo;
++
+       flake = import (outPath + "/flake.nix");
+ 
+       inputs = mapAttrs (inputName: inputSpec: allNodes.${resolveInput inputSpec}.result) (
+@@ -123,14 +117,14 @@ let
+         # sourceInfo does not necessarily match the outPath of the flake,
+         # as the flake may be in a subdirectory of a source.
+         # This is shadowed in the next //
+-        // sourceInfo
++        // exposedInfo
+         // {
+           # This shadows the sourceInfo.outPath
+           inherit outPath;
+ 
+           inherit inputs;
+           inherit outputs;
+-          inherit sourceInfo;
++          sourceInfo = exposedInfo;
+           _type = "flake";
+         };
+ 
+@@ -140,11 +134,19 @@ let
+           assert !(node.buildTime or false);
+           result
+         else
+-          sourceInfo // { inherit sourceInfo outPath; };
++          exposedInfo
++          // {
++            sourceInfo = exposedInfo;
++            inherit outPath;
++          };
+ 
+     in
+     {
+-      result = if shareKeys.${key} == null then unshared else share "flake-input:${shareKeys.${key}}" unshared;
++      result =
++        let
++          shared = if shareKeys.${key} == null then unshared else share "flake-input:${shareKeys.${key}}" unshared;
++        in
++        if pnix.events ? ${key} then builtins.pnixInputUse pnix.events.${key} shared else shared;
+ 
+       inherit outPath sourceInfo;
+     }
 diff --git a/src/libflake/flake.cc b/src/libflake/flake.cc
-index 93217a7..17ea026 100644
+index ae65c0f..65b6125 100644
 --- a/src/libflake/flake.cc
 +++ b/src/libflake/flake.cc
-@@ -1041,9 +1041,12 @@ std::map<std::string, std::optional<std::string>> pnixShareKeys(const LockedFlak
-         std::optional<std::string> key;
-         try {
-             auto & node = nodes.at(name);
+@@ -992,7 +992,12 @@ lockFlake(const Settings & settings, EvalState & state, const FlakeRef & topRef,
+     auto useRegistries = lockFlags.useRegistries.value_or(settings.useRegistries);
+     auto useRegistriesTop = useRegistries ? fetchers::UseRegistries::All : fetchers::UseRegistries::No;
+ 
+-    return lockFlake(settings, state, topRef, lockFlags, getFlake(state, topRef, useRegistriesTop, {}, false));
++    auto flake = [&] {
++        EvalState::pnixMountingRoot = true;
++        Finally clear([&] { EvalState::pnixMountingRoot = false; });
++        return getFlake(state, topRef, useRegistriesTop, {}, false);
++    }();
++    return lockFlake(settings, state, topRef, lockFlags, std::move(flake));
+ }
+ 
+ LockedFlake
+@@ -1003,6 +1008,75 @@ lockFlake(const Settings & settings, EvalState & state, const SourcePath & flake
+     return lockFlake(settings, state, fakeRef, lockFlags, readFlake(state, fakeRef, fakeRef, fakeRef, flakeDir, {}));
+ }
+ 
++std::map<std::string, std::optional<std::string>> pnixShareKeys(const LockedFlake & lockedFlake)
++{
++    auto [lockFileStr, keyMap] = lockedFlake.lockFile.to_string();
++    auto lock = nlohmann::json::parse(lockFileStr);
++    std::set<std::string> overridden;
++    for (auto & [node, _] : lockedFlake.nodePaths)
++        if (auto key = keyMap.find(node); key != keyMap.end())
++            overridden.insert(key->second);
++    auto & nodes = lock.at("nodes");
++    auto root = lock.at("root").get<std::string>();
++
++    /* As call-flake.nix resolves an input spec: a node name, or a path of
++       input names from the root. */
++    std::function<std::string(const nlohmann::json &)> resolve = [&](const nlohmann::json & spec) {
++        if (!spec.is_array())
++            return spec.get<std::string>();
++        auto node = root;
++        for (auto & name : spec)
++            node = resolve(nodes.at(node).at("inputs").at(name.get<std::string>()));
++        return node;
++    };
++
++    std::map<std::string, std::optional<std::string>> keys;
++    std::set<std::string> visiting;
++    std::function<std::optional<std::string>(const std::string &)> keyOf =
++        [&](const std::string & name) -> std::optional<std::string> {
++        if (auto i = keys.find(name); i != keys.end())
++            return i->second;
++        if (!visiting.insert(name).second)
++            return std::nullopt;
++        std::optional<std::string> key;
++        try {
++            auto & node = nodes.at(name);
 +            /* Without either, the reference does not say what is fetched. */
 +            auto identified =
 +                node.contains("locked") && (node["locked"].contains("narHash") || node["locked"].contains("rev"));
-             auto relative = node.contains("locked") && node["locked"].value("type", "") == "path"
-                             && !node["locked"].value("path", "").starts_with("/");
--            if (name != root && !overridden.contains(name) && node.contains("locked") && !relative
++            auto relative = node.contains("locked") && node["locked"].value("type", "") == "path"
++                            && !node["locked"].value("path", "").starts_with("/");
 +            if (name != root && !overridden.contains(name) && identified && !relative
-                 && !node.value("buildTime", false)) {
-                 auto inputs = nlohmann::json::object();
-                 bool all = true;
-@@ -1117,7 +1120,7 @@ void callFlake(EvalState & state, const LockedFlake & lockedFlake, Value & vRes)
-        or a kept value that used an input depends on that input's key, not
-        on the whole lock file. */
-     auto shareKeys = pnixShareKeys(lockedFlake);
--    auto rootKey = pnixdeps::enabled && state.pnixReads->enabled
++                && !node.value("buildTime", false)) {
++                auto inputs = nlohmann::json::object();
++                bool all = true;
++                if (node.contains("inputs"))
++                    for (auto & [inputName, spec] : node["inputs"].items()) {
++                        auto inputKey = keyOf(resolve(spec));
++                        if (!inputKey) {
++                            all = false;
++                            break;
++                        }
++                        inputs[inputName] = *inputKey;
++                    }
++                if (all)
++                    key =
++                        nlohmann::json{
++                            {"locked", node["locked"]}, {"flake", node.value("flake", true)}, {"inputs", inputs}}
++                            .dump();
++            }
++        } catch (nlohmann::json::exception &) {
++            key.reset();
++        }
++        visiting.erase(name);
++        keys[name] = key;
++        return key;
++    };
++    for (auto & [name, _] : nodes.items())
++        keyOf(name);
++    return keys;
++}
++
+ void callFlake(EvalState & state, const LockedFlake & lockedFlake, Value & vRes)
+ {
+     auto [lockFileStr, keyMap] = lockedFlake.lockFile.to_string();
+@@ -1041,8 +1115,38 @@ void callFlake(EvalState & state, const LockedFlake & lockedFlake, Value & vRes)
+     auto vLocks = state.allocValue();
+     vLocks->mkString(lockFileStr, state.mem);
+ 
+-    Value * args[] = {vLocks, &vOverrides};
++    /* The share keys, and for a resident evaluator recording what answers
++       depend on, the event each shared input's result carries: an answer
++       or a kept value that used an input depends on that input's key, not
++       on the whole lock file. */
++    auto shareKeys = pnixShareKeys(lockedFlake);
 +    auto rootKey = state.pnixReads->enabled
-                        ? EvalState::pnixInputKey(lockedFlake.flake.lockedRef.input)
-                        : std::nullopt;
-     auto keys = state.buildBindings(shareKeys.size());
++                       ? EvalState::pnixInputKey(lockedFlake.flake.lockedRef.input)
++                       : std::nullopt;
++    auto keys = state.buildBindings(shareKeys.size());
++    auto events = state.buildBindings(shareKeys.size());
++    for (auto & [name, key] : shareKeys) {
++        auto & vKey = keys.alloc(state.symbols.create(name));
++        if (!key) {
++            vKey.mkNull();
++            continue;
++        }
++        vKey.mkString(*key, state.mem);
++        if (rootKey) {
++            auto digest = hashString(HashAlgorithm::SHA256, *key).to_string(HashFormat::Base16, false);
++            events.alloc(state.symbols.create(name))
++                .mkString(*rootKey + "\x1fI\x1f" + name + "\x1f" + digest, state.mem);
++        }
++    }
++    auto pnix = state.buildBindings(2);
++    pnix.alloc("shareKeys").mkAttrs(keys);
++    pnix.alloc("events").mkAttrs(events);
++    auto vPnix = state.allocValue();
++    vPnix->mkAttrs(pnix);
++
++    Value * args[] = {vLocks, &vOverrides, vPnix};
+     state.callFunction(**libFlakeState.vCallFlake, args, vRes, noPos);
++
+ }
+ 
+ std::optional<Fingerprint> LockedFlake::getFingerprint(Store & store, const fetchers::Settings & fetchSettings) const
+diff --git a/src/libflake/include/nix/flake/flake.hh b/src/libflake/include/nix/flake/flake.hh
+index 99720c9..9e22fa6 100644
+--- a/src/libflake/include/nix/flake/flake.hh
++++ b/src/libflake/include/nix/flake/flake.hh
+@@ -259,6 +259,16 @@ lockFlake(const Settings & settings, EvalState & state, const SourcePath & flake
+ 
+ void callFlake(EvalState & state, const LockedFlake & lockedFlake, Value & v);
+ 
++/**
++ * By lock file node: a key that determines the node's result completely
++ * (its locked attributes and the keys of the nodes its inputs resolve to),
++ * or none when its result also depends on something else: the root,
++ * overridden nodes, nodes relative to their parent, build-time inputs and
++ * nodes on a cycle. A resident evaluator shares an input's result by this
++ * key, and an answer that used an input depends on its key.
++ */
++std::map<std::string, std::optional<std::string>> pnixShareKeys(const LockedFlake & lockedFlake);
++
+ } // namespace flake
+ 
+ } // namespace nix
 diff --git a/src/libutil/mounted-source-accessor.cc b/src/libutil/mounted-source-accessor.cc
 index 0346f98..05571b8 100644
 --- a/src/libutil/mounted-source-accessor.cc

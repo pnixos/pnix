@@ -214,8 +214,39 @@ const FACTS: &[(&str, &str)] = &[
     ("isPlain", "builtins.toJSON (here == \"${plain}\")"),
 ];
 
-/// Outputs of the flake in `inner/`, which reads above itself.
-const INNER: &[&str] = &["own", "above", "copy"];
+/// Outputs of the flake in `inner/`, which reads above itself, and names
+/// the source of an input it does not have: an evaluation that did not fetch
+/// it may not read it, though the evaluator did for another flake.
+const INNER: &[(&str, &str)] = &[
+    ("own", "builtins.readFile ./v"),
+    ("above", "builtins.readFile ../value.txt"),
+    ("copy", r#""${../proto}""#),
+    (
+        "foreignExists",
+        r#"builtins.toJSON (builtins.pathExists "FOREIGN/x")"#,
+    ),
+    ("foreignRead", r#"builtins.readFile "FOREIGN/x""#),
+    (
+        "foreignLiteral",
+        "builtins.toJSON (builtins.pathExists FOREIGN/x)",
+    ),
+    (
+        "foreignAppended",
+        r#"builtins.toJSON (builtins.pathExists (/. + "FOREIGN/x"))"#,
+    ),
+    (
+        "foreignLinked",
+        "builtins.toJSON (builtins.pathExists ./foreign/x)",
+    ),
+    (
+        "foreignCopied",
+        r#""${builtins.path { path = "FOREIGN"; name = "foreign"; }}""#,
+    ),
+    (
+        "foreignContext",
+        r#"builtins.readFile (builtins.appendContext "FOREIGN/x" { "FOREIGN".path = true; })"#,
+    ),
+];
 
 const DEFAULT_KINDS: &[&str] = &["packages", "checks", "devShells"];
 
@@ -465,8 +496,7 @@ impl World<'_> {
             .env("XDG_RUNTIME_DIR", self.base.join("run"))
             .env("TMPDIR", self.base.join("run"))
             .env("PNIX_EVALD_CACHE", self.base.join("run/answers"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env_remove("PNIX_KEEP_VALUES");
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
         if plain {
             command
                 .env("PNIX_EVALD", "0")
@@ -575,10 +605,6 @@ impl World<'_> {
             "{ outputs = { self }: { value = builtins.readFile ./v; source = \"${self}\"; }; }\n"
                 .into(),
         );
-        content.insert(
-            "inner/flake.nix".into(),
-            "{ outputs = { self }: { values = { own = builtins.readFile ./v; above = builtins.readFile ../value.txt; copy = \"${../proto}\"; }; }; }\n".into(),
-        );
         let first = base.join("t0");
         for (name, contents) in &content {
             write(&first, name, contents)?;
@@ -592,6 +618,24 @@ impl World<'_> {
         )?;
         let lock = fs::read_to_string(first.join("flake.lock")).map_err(|e| e.to_string())?;
         content.insert("flake.lock".into(), lock);
+        let mut source = self.nix(&options.reference, true);
+        source.args(["eval", "--raw"]);
+        source.arg(format!("{}#values.plainSource", first.display()));
+        let foreign = text(&mut source)?;
+        let values: String = INNER
+            .iter()
+            .map(|(name, body)| format!("    {name} = {};\n", body.replace("FOREIGN", &foreign)))
+            .collect();
+        for (name, contents) in [
+            (
+                "inner/flake.nix",
+                format!("{{ outputs = {{ self }}: {{ values = {{\n{values}  }}; }}; }}\n"),
+            ),
+            ("inner/foreign", format!("->{foreign}")),
+        ] {
+            write(&first, name, &contents)?;
+            content.insert(name.into(), contents);
+        }
         git(&first, &["add", "-A"])?;
         git(&first, &["commit", "-qm", "1"])?;
         git(&first, &["worktree", "add", "-q", "../t1"])?;
@@ -814,12 +858,12 @@ impl World<'_> {
                     Some(vec![kind, fact]),
                 )
             }
-            80..=87 => {
+            80..=84 => {
                 let app = *self.random.pick(&["copied", "ofSelf"]);
                 (own(&["run", &format!("{reference}#{app}")]), None)
             }
-            88..=93 => {
-                let output = *self.random.pick(INNER);
+            85..=94 => {
+                let output = self.random.pick(INNER).0;
                 (
                     own(&[
                         "eval",
