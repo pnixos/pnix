@@ -35,6 +35,10 @@ set) are evaluated once and reused by later evaluations.
 /// longer, since what it holds is memory that others need.
 const IDLE_EXIT: Duration = Duration::from_secs(60);
 const IDLE_CHECK: Duration = Duration::from_secs(5);
+/// Whether an answer may be given for another revision of its flake than the
+/// one it was computed from. Off: what an answer says it was computed from has
+/// been found incomplete, and an old build was given for a new source.
+const REUSE_ACROSS_REVISIONS: bool = false;
 static BUSY: AtomicBool = AtomicBool::new(false);
 static LAST_ACTIVITY: AtomicU64 = AtomicU64::new(0);
 
@@ -228,7 +232,12 @@ impl Evaluator {
                 {
                     return Ok(answer);
                 }
-                for (deps, answer) in ev.kept.reusable(kind, request) {
+                let reusable = if REUSE_ACROSS_REVISIONS {
+                    ev.kept.reusable(kind, request)
+                } else {
+                    Vec::new()
+                };
+                for (deps, answer) in reusable {
                     if ev.deps_hold(flake.locked, &deps) && ev.still_valid_text(&answer) {
                         if let Some(fp) = &flake.fingerprint {
                             ev.kept.put_exact(fp, kind, request, &answer);
@@ -252,7 +261,7 @@ impl Evaluator {
                     if let Some(fp) = &flake.fingerprint {
                         ev.kept.put_exact(fp, kind, request, &answer);
                     }
-                    if let Ok(deps) = ev.deps(flake.locked, used) {
+                    if REUSE_ACROSS_REVISIONS && let Ok(deps) = ev.deps(flake.locked, used) {
                         ev.kept.put_reusable(kind, request, &deps, &answer);
                     }
                 }

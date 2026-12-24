@@ -14,8 +14,10 @@ use std::time::{Duration, SystemTime};
 /// (format v1), or that copied local files from a cache without recording
 /// the reads (v2), can depend on more than they say. Answers that record
 /// only the inputs they used (v4) must not be read by an evaluator that
-/// checks every node of the lock file (v3).
-const FORMAT: &str = "v4";
+/// checks every node of the lock file (v3). Answers of v4 were reused across
+/// revisions while their dependencies said less than they were computed from,
+/// and written as the exact answer for the new revision too.
+const FORMAT: &str = "v5";
 const REUSABLE_PER_KEY: usize = 4;
 const EXACT_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
