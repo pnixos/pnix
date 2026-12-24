@@ -125,20 +125,25 @@ unsafe extern "C" {
         callback: nix_get_string_callback,
         user_data: *mut c_void,
     ) -> nix_err;
-    pub fn nix_locked_flake_pnix_deps_of(
+    pub fn nix_locked_flake_pnix_deps(
         context: *mut nix_c_context,
         fetch_settings: *mut nix_fetchers_settings,
         state: *mut EvalState,
         locked: *mut nix_locked_flake,
-        set: u32,
         callback: nix_get_string_callback,
         user_data: *mut c_void,
     ) -> nix_err;
-    pub fn nix_pnix_deps_take() -> u32;
+    pub fn nix_locked_flake_pnix_ref(
+        context: *mut nix_c_context,
+        locked: *mut nix_locked_flake,
+        callback: nix_get_string_callback,
+        user_data: *mut c_void,
+    ) -> nix_err;
     pub fn nix_pnix_keep_values() -> bool;
     pub fn nix_pnix_serve(
         context: *mut nix_c_context,
         state: *mut EvalState,
+        locked: *mut nix_locked_flake,
         request: *const c_char,
         callback: nix_get_string_callback,
         user_data: *mut c_void,

@@ -399,6 +399,66 @@ and its commits are clean, so each revision is mounted at its own path.
 The test that finds it asks one question that copies a file, then another
 that copies the same file, then edits the file and asks the second first.
 
+### Found later: old builds for new sources (2026-12-24)
+
+`record-the-whole-request.patch`. `nix run` of a clean commit ran a program
+built from the sources of the day before. Three mistakes, each enough for a
+wrong answer:
+
+- **Reads named after another checkout.** Sources are mounted at the store
+  path of their content, and the log of what is read there was named after
+  the checkout mounted first. An answer for a second checkout with the same
+  content (a worktree, a clone) looked for reads under its own name, found
+  none, and said it was computed from nothing. It then held for every later
+  revision, and was written as the exact answer of each. After a garbage
+  collection a few events were there after all: values at reused addresses
+  had sets left from earlier requests ("which only adds dependencies", as
+  above), and those can be of the second checkout. An answer that named
+  only one file of twenty was one of these.
+- **A checkout read from another one's working tree.** The accessor mounted
+  at a store path stayed there when the path was mounted again
+  (`mounts.emplace`), and that of a dirty checkout reads its working tree.
+  Once it was edited, another checkout with the old content was evaluated
+  from the new files. This needs no reuse: the evaluation itself was wrong.
+- **Metadata never recorded.** `call-flake.nix` asked for
+  `builtins.__pnixRecordingReads`, a name `builtins` does not have, so no use
+  of `rev`, `lastModified` or `narHash` was an event.
+
+**What replaces it.** Answers no longer depend on what values carry. A
+request starts with nothing remembered of any local source
+(`EvalState::pnixBegin`: work left over from the last request has ended, the
+caches of files and values of files are empty, the logs too), and everything
+read from the flake's source until the answer is there belongs to the answer,
+whichever value it was read for. What stays between requests is what a key
+determines: files of the store, and inputs shared under a key made of their
+locked references. The use of a shared input is recorded per request; the
+other inputs count by their references, used or not.
+
+A flake can also depend on its source without reading it, because it sees the
+store path, a hash of all of it. Repeating the path is found where it comes
+out (derivations, files, the answer). A use that need not leave it in the
+result, such as hashing it, cutting through it or sorting by it, makes the
+answer depend on the whole tree (`EvalState::pnixObserve`). A primop counts as
+such a use unless it is on the list of those that are not, so one added later
+is safe until somebody looks at it. Matching is allowed where it cannot tell
+one hash from another: every character and class in the expression accepts all
+the characters of a hash or none.
+
+What cannot be said is not kept: no `flake.nix` among the reads, an input
+that nothing identifies, something fetched without a lock, lazy trees, values
+taken across revisions. The store on disk checks the first by itself, when it
+writes and when it reads. A reused answer is not written as the exact answer
+of the new revision.
+
+The price is grain. An answer depends on files, not on the regions of their
+expressions, so a comment in a file that was read evaluates again. Regions
+and sets per value remain for `PNIX_KEEP_VALUES=1` only, whose answers are not
+kept.
+
+**Why no test saw it.** The edit oracle and the replays had one checkout, in
+which no content came twice, and compared no metadata. `nix run .#history`
+(`doc/harness.md`) is made of what they left out.
+
 ## Step 5: one code path
 
 `one-code-path.patch`. pnix's `nix` used to be `pnix-nix`, a front end in

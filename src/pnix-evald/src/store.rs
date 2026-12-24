@@ -16,8 +16,9 @@ use std::time::{Duration, SystemTime};
 /// only the inputs they used (v4) must not be read by an evaluator that
 /// checks every node of the lock file (v3). Answers of v4 were reused across
 /// revisions while their dependencies said less than they were computed from,
-/// and written as the exact answer for the new revision too.
-const FORMAT: &str = "v5";
+/// and written as the exact answer for the new revision too. v5 kept none to
+/// reuse, and v6 says with an answer everything its request read.
+const FORMAT: &str = "v6";
 const REUSABLE_PER_KEY: usize = 4;
 const EXACT_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -60,21 +61,26 @@ fn write_atomically(path: &Path, contents: &str) {
     }
 }
 
+/// Whether what an answer says it was computed from can be all of it: every
+/// answer for a flake was computed from its `flake.nix`. The evaluator does
+/// not describe an answer otherwise; this does not take its word for it.
+fn plausible(deps: &str) -> bool {
+    deps.match_indices("\"F:/").any(|(i, _)| {
+        deps[i + 1..]
+            .split('"')
+            .next()
+            .is_some_and(|read| read.ends_with("/flake.nix"))
+    })
+}
+
 impl Store {
     /// A store that keeps nothing.
     pub fn none() -> Store {
         Store { root: None }
     }
 
-    /// Answers of evaluators that take values across revisions are kept
-    /// apart, so that they are never reused by one that does not.
-    pub fn new(settings: &str, keep_values: bool) -> Store {
-        let format = if keep_values {
-            format!("{FORMAT}-values")
-        } else {
-            FORMAT.to_owned()
-        };
-        let root = cache_dir().map(|dir| dir.join(format).join(settings));
+    pub fn new(settings: &str) -> Store {
+        let root = cache_dir().map(|dir| dir.join(FORMAT).join(settings));
         if let Some(root) = &root
             && let Ok(entries) = std::fs::read_dir(root.join("exact"))
         {
@@ -140,7 +146,9 @@ impl Store {
             if parts.next() != Some(header.as_str()) {
                 continue;
             }
-            if let (Some(answer), Some(deps)) = (parts.next(), parts.next()) {
+            if let (Some(answer), Some(deps)) = (parts.next(), parts.next())
+                && plausible(deps)
+            {
                 found.push((deps.to_owned(), answer.to_owned()));
             }
         }
@@ -148,7 +156,9 @@ impl Store {
     }
 
     pub fn put_reusable(&self, mode: &str, key: &str, deps: &str, answer: &str) {
-        if let Some(root) = &self.root {
+        if let Some(root) = &self.root
+            && plausible(deps)
+        {
             write_atomically(
                 &root
                     .join("reuse")
@@ -164,6 +174,8 @@ impl Store {
 mod tests {
     use super::Store;
 
+    const DEPS: &str = "{\"reads\":{\"F:/flake.nix\":\"1\"}}\nline";
+
     #[test]
     fn answers_survive_a_new_store_and_keys_do_not_mix() {
         let dir = std::env::temp_dir().join(format!("pnix-store-test-{}", std::process::id()));
@@ -171,12 +183,7 @@ mod tests {
             root: Some(dir.clone()),
         };
         store.put_exact("fp", "build", "k", "build\t/nix/store/a.drv\tout");
-        store.put_reusable(
-            "build",
-            "k",
-            "{\"deps\":1}\nline",
-            "build\t/nix/store/a.drv\tout",
-        );
+        store.put_reusable("build", "k", DEPS, "build\t/nix/store/a.drv\tout");
         let again = Store {
             root: Some(dir.clone()),
         };
@@ -187,12 +194,18 @@ mod tests {
         assert_eq!(again.exact("fp", "build", "other"), None);
         assert_eq!(
             again.reusable("build", "k"),
-            vec![(
-                "{\"deps\":1}\nline".to_owned(),
-                "build\t/nix/store/a.drv\tout".to_owned()
-            )]
+            vec![(DEPS.to_owned(), "build\t/nix/store/a.drv\tout".to_owned())]
         );
         assert!(again.reusable("develop", "k").is_empty());
+        for incomplete in [
+            "{}",
+            "{\"reads\":{}}",
+            "{\"reads\":{\"F:/nix/deps.nix\":\"1\"}}",
+            "{\"reads\":{\"S:/flake.nix\":\"1\"}}",
+        ] {
+            store.put_reusable("build", "incomplete", incomplete, "answer");
+            assert!(again.reusable("build", "incomplete").is_empty());
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -35,10 +35,8 @@ set) are evaluated once and reused by later evaluations.
 /// longer, since what it holds is memory that others need.
 const IDLE_EXIT: Duration = Duration::from_secs(60);
 const IDLE_CHECK: Duration = Duration::from_secs(5);
-/// Whether an answer may be given for another revision of its flake than the
-/// one it was computed from. Off: what an answer says it was computed from has
-/// been found incomplete, and an old build was given for a new source.
-const REUSE_ACROSS_REVISIONS: bool = false;
+/// What an answer says for the flake's locked reference (pnix.hh).
+const LOCKED_REF: &str = "@pnix-locked-ref@";
 static BUSY: AtomicBool = AtomicBool::new(false);
 static LAST_ACTIVITY: AtomicU64 = AtomicU64::new(0);
 
@@ -143,7 +141,11 @@ impl Evaluator {
             ))?;
             ev.state = ev.nonnull(nix_eval_state_build(ctx, builder))?;
             ev.check(nix_eval_state_pnix_record_reads(ctx, ev.state))?;
-            ev.kept = store::Store::new(&client::settings_fingerprint(), nix_pnix_keep_values());
+            /* Values taken from another revision are not recorded, so no
+            answer computed with them is kept. */
+            if !nix_pnix_keep_values() {
+                ev.kept = store::Store::new(&client::settings_fingerprint());
+            }
             Ok(ev)
         }
     }
@@ -165,17 +167,16 @@ impl Evaluator {
         )
     }
 
-    /// What an answer was computed from: the reads, whole trees and
-    /// metadata among the events of the dependency set it used.
-    fn deps(&self, locked: *mut nix_locked_flake, used: u32) -> Result<String, String> {
+    /// What the answer just computed was computed from, or an error when
+    /// that cannot be said.
+    fn deps(&self, locked: *mut nix_locked_flake) -> Result<String, String> {
         let mut out = String::new();
         self.check(unsafe {
-            nix_locked_flake_pnix_deps_of(
+            nix_locked_flake_pnix_deps(
                 self.ctx,
                 self.fetch_settings,
                 self.state,
                 locked,
-                used,
                 collect_string,
                 (&mut out as *mut String).cast(),
             )
@@ -208,14 +209,15 @@ impl Evaluator {
     /// What Nix's own code says an installable evaluates to
     /// (nix_pnix_serve), with this evaluator's answers kept and reused as
     /// for every other request: per locked flake, and across revisions
-    /// while what the answer used still holds.
+    /// while everything the answer was computed from is the same. Also says
+    /// how it was answered.
     fn serve(
         &mut self,
         cwd: &str,
         installable: &str,
         overrides: &[(String, String)],
         request: &str,
-    ) -> Result<String, String> {
+    ) -> Result<(&'static str, String), String> {
         self.with_flake(
             cwd,
             installable,
@@ -223,56 +225,65 @@ impl Evaluator {
             overrides,
             |ev, _, _, flake| unsafe {
                 if flake.nix_config {
-                    return Ok(r#"{"pass":"the flake sets nixConfig"}"#.to_owned());
+                    return Ok((
+                        "passed",
+                        r#"{"pass":"the flake sets nixConfig"}"#.to_owned(),
+                    ));
                 }
+                let mut locked_ref = String::new();
+                ev.check(nix_locked_flake_pnix_ref(
+                    ev.ctx,
+                    flake.locked,
+                    collect_string,
+                    (&mut locked_ref as *mut String).cast(),
+                ))?;
+                let for_this_revision = |answer: &str| {
+                    answer.replace(&json_string(LOCKED_REF), &json_string(&locked_ref))
+                };
                 let kind = "installable";
                 if let Some(fp) = &flake.fingerprint
                     && let Some(answer) = ev.kept.exact(fp, kind, request)
                     && ev.still_valid_text(&answer)
                 {
-                    return Ok(answer);
+                    return Ok(("kept", for_this_revision(&answer)));
                 }
-                let reusable = if REUSE_ACROSS_REVISIONS {
-                    ev.kept.reusable(kind, request)
-                } else {
-                    Vec::new()
-                };
-                for (deps, answer) in reusable {
+                /* A reused answer is not written as this revision's own: if
+                it ever were wrong, it would be so for good. */
+                for (deps, answer) in ev.kept.reusable(kind, request) {
                     if ev.deps_hold(flake.locked, &deps) && ev.still_valid_text(&answer) {
-                        if let Some(fp) = &flake.fingerprint {
-                            ev.kept.put_exact(fp, kind, request, &answer);
-                        }
-                        return Ok(answer);
+                        return Ok(("reused", for_this_revision(&answer)));
                     }
                 }
                 let c_request = cstring(request)?;
-                nix_pnix_deps_take();
                 let mut answer = String::new();
-                let served = ev.check(nix_pnix_serve(
+                ev.check(nix_pnix_serve(
                     ev.ctx,
                     ev.state,
+                    flake.locked,
                     c_request.as_ptr(),
                     collect_string,
                     (&mut answer as *mut String).cast(),
-                ));
-                let used = nix_pnix_deps_take();
-                served?;
-                if answer.starts_with(r#"{"ok""#) {
-                    if let Some(fp) = &flake.fingerprint {
-                        ev.kept.put_exact(fp, kind, request, &answer);
-                    }
-                    if REUSE_ACROSS_REVISIONS && let Ok(deps) = ev.deps(flake.locked, used) {
-                        ev.kept.put_reusable(kind, request, &deps, &answer);
-                    }
+                ))?;
+                if !answer.starts_with(r#"{"ok""#) {
+                    return Ok(("passed", answer));
                 }
-                Ok(answer)
+                if let Some(fp) = &flake.fingerprint {
+                    ev.kept.put_exact(fp, kind, request, &answer);
+                }
+                match ev.deps(flake.locked) {
+                    Ok(deps) => ev.kept.put_reusable(kind, request, &deps, &answer),
+                    Err(why) => eprintln!("pnix-evald: {why}"),
+                }
+                Ok(("evaluated", for_this_revision(&answer)))
             },
         )
     }
 
-    /// Whether every derivation an answer names is still in the store.
+    /// Whether everything an answer needs is still in the store: the paths
+    /// it requires, and every derivation it names.
     fn still_valid_text(&self, answer: &str) -> bool {
         let store_dir = "/nix/store/";
+        let required = answer.rfind("\"requires\":").unwrap_or(answer.len());
         let mut rest = answer;
         while let Some(i) = rest.find(store_dir) {
             let path: String = rest[i..]
@@ -280,7 +291,8 @@ impl Evaluator {
                 .take_while(|c| c.is_ascii_alphanumeric() || "/+-._?=".contains(*c))
                 .collect();
             let base: String = path.splitn(5, '/').take(4).collect::<Vec<_>>().join("/");
-            if base.ends_with(".drv") && !self.still_valid(&base) {
+            let required = answer.len() - rest.len() + i >= required;
+            if (required || base.ends_with(".drv")) && !self.still_valid(&base) {
                 return false;
             }
             rest = &rest[i + path.len().max(1)..];
@@ -539,7 +551,7 @@ fn handle(
     ev: &mut Evaluator,
     stamp: &[Option<SystemTime>],
     stream: UnixStream,
-) -> Result<bool, String> {
+) -> Result<Next, String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut line = String::new();
@@ -550,31 +562,49 @@ fn handle(
     let reply = match fields.as_slice() {
         ["quit"] => {
             let _ = (&stream).write_all(b"ok\tbye\n");
-            return Ok(false);
+            return Ok(Next::Leave);
         }
-        ["installable", cwd, installable, count, rest @ ..] => {
+        // Another version's answers are its own; it asks its own evaluator.
+        ["ask" | "eval", version, ..] if *version != client::version() => {
+            send(&stream, format!("err\t{}\n", client::OTHER_VERSION))?;
+            return Ok(Next::Refused);
+        }
+        ["ask", _, cwd, installable, count, rest @ ..] => {
             let started = Instant::now();
             let count: usize = count.parse().unwrap_or(usize::MAX);
-            let reply = if rest.len() != count * 2 + 1 {
-                r#"{"pass":"a malformed request"}"#.to_owned()
+            let (how, reply) = if rest.len() != count * 2 + 1 {
+                ("passed", r#"{"pass":"a malformed request"}"#.to_owned())
             } else if config_stamp() != stamp {
                 keep_going = false;
-                r#"{"pass":"the Nix configuration changed"}"#.to_owned()
+                (
+                    "passed",
+                    r#"{"pass":"the Nix configuration changed"}"#.to_owned(),
+                )
             } else {
                 let overrides: Vec<(String, String)> = rest[..count * 2]
                     .chunks(2)
                     .map(|pair| (pair[0].to_owned(), pair[1].to_owned()))
                     .collect();
                 ev.serve(cwd, installable, &overrides, rest[count * 2])
-                    .unwrap_or_else(|e| format!(r#"{{"pass":{}}}"#, json_string(&e)))
+                    .unwrap_or_else(|e| {
+                        if e.contains(UNFINISHED) {
+                            keep_going = false;
+                        }
+                        ("passed", format!(r#"{{"pass":{}}}"#, json_string(&e)))
+                    })
             };
             eprintln!(
-                "pnix-evald: {installable} in {:.3} s",
-                started.elapsed().as_secs_f64()
+                "pnix-evald: {installable} in {:.3} s: {how}{}",
+                started.elapsed().as_secs_f64(),
+                if how == "passed" {
+                    format!(": {reply}")
+                } else {
+                    String::new()
+                }
             );
             format!("ok\t{reply}\n")
         }
-        ["eval", cwd, installable @ ..] => {
+        ["eval", _, cwd, installable @ ..] => {
             let installable = &installable.join("\t");
             let started = Instant::now();
             let result = ev.eval(cwd, installable);
@@ -590,15 +620,25 @@ fn handle(
         }
         _ => format!("err\tunknown request '{line}'\n"),
     };
-    send(&stream, reply, keep_going)
+    send(&stream, reply)?;
+    Ok(if keep_going { Next::Stay } else { Next::Leave })
 }
 
-fn send(stream: &UnixStream, text: String, keep_going: bool) -> Result<bool, String> {
-    let mut stream = stream;
-    stream
-        .write_all(text.as_bytes())
-        .map_err(|e| e.to_string())?;
-    Ok(keep_going)
+/// What an evaluator does after a request.
+#[derive(PartialEq)]
+enum Next {
+    Stay,
+    /// It stays, but that was no use of it: it leaves when nobody it can
+    /// answer has asked for long enough.
+    Refused,
+    Leave,
+}
+
+/// Said by EvalState::pnixBegin when work of an earlier request does not end.
+const UNFINISHED: &str = "work of an earlier request is still going on";
+
+fn send(mut stream: &UnixStream, text: String) -> Result<(), String> {
+    stream.write_all(text.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// The listening socket systemd passed (socket activation), if any.
@@ -744,17 +784,17 @@ fn serve(socket: &Path) -> Result<(), String> {
     eprintln!("pnix-evald: listening on {}", socket.display());
     for stream in listener.incoming() {
         BUSY.store(true, Ordering::SeqCst);
-        let keep_going = match stream {
+        let next = match stream {
             Ok(stream) => handle(&mut ev, &stamp, stream).unwrap_or_else(|e| {
                 eprintln!("pnix-evald: {e}");
-                true
+                Next::Stay
             }),
             Err(e) => {
                 eprintln!("pnix-evald: accept: {e}");
-                true
+                Next::Stay
             }
         };
-        if !keep_going || idle_exit.is_zero() {
+        if next == Next::Leave || idle_exit.is_zero() {
             break;
         }
         if resident_bytes().is_some_and(|bytes| bytes > limit) {
@@ -772,7 +812,9 @@ fn serve(socket: &Path) -> Result<(), String> {
                 resident_bytes().unwrap_or(0) >> 20
             );
         }
-        LAST_ACTIVITY.store(now_secs(), Ordering::SeqCst);
+        if next != Next::Refused {
+            LAST_ACTIVITY.store(now_secs(), Ordering::SeqCst);
+        }
         BUSY.store(false, Ordering::SeqCst);
     }
     if owns_socket {

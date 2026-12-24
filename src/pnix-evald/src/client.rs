@@ -19,6 +19,24 @@ pub fn service_socket_path() -> PathBuf {
     PathBuf::from(format!("/run/pnix-evald/{name}.sock"))
 }
 
+/// The version of this evaluator, the hash in its store path: a command
+/// takes answers only from the evaluator it was built with (pnix-client.cc).
+pub fn version() -> String {
+    std::env::current_exe()
+        .and_then(|exe| exe.canonicalize())
+        .ok()
+        .and_then(|exe| version_of(&exe))
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// What an evaluator says to a command of another version.
+pub const OTHER_VERSION: &str = "this evaluator has another version";
+
+fn version_of(exe: &Path) -> Option<String> {
+    let name = exe.parent()?.parent()?.file_name()?.to_str()?;
+    Some(name.split('-').next().unwrap_or(name).to_owned())
+}
+
 /// Settings that never change what an evaluation returns:
 /// they only shape fetching and building, which the real nix still does.
 pub const NEUTRAL_SETTINGS: &[&str] = &[
@@ -111,11 +129,12 @@ pub fn socket_path() -> PathBuf {
     }
 }
 
-/// Where an evaluator this user starts itself listens.
+/// Where an evaluator this user starts itself listens, by its version.
 fn own_socket_path() -> PathBuf {
     const MAX_SOCKET_PATH: usize = 100;
     let uid = unsafe { libc::getuid() };
-    let name = format!("pnix-evald-{uid}.sock");
+    let version: String = version().chars().take(8).collect();
+    let name = format!("pnix-evald-{uid}-{version}.sock");
     [
         std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
         user_temp_dir(),
@@ -223,12 +242,29 @@ pub fn request(socket: &Path, line: &str) -> Result<String, String> {
 pub fn eval(installable: &str) -> Result<String, String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let cwd = cwd.to_string_lossy();
-    request(&socket_path(), &format!("eval\t{cwd}\t{installable}\n"))
+    let line = format!("eval\t{}\t{cwd}\t{installable}\n", version());
+    let socket = socket_path();
+    match request(&socket, &line) {
+        // A service of another version; this one starts its own.
+        Err(e) if e == OTHER_VERSION && socket == service_socket_path() => {
+            request(&own_socket_path(), &line)
+        }
+        answer => answer,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::neutral_config;
+    use super::{neutral_config, version_of};
+    use std::path::Path;
+
+    #[test]
+    fn a_version_is_the_hash_of_the_store_path() {
+        assert_eq!(
+            version_of(Path::new("/nix/store/abc-pnix-evald-0.1.0/bin/pnix-evald")).as_deref(),
+            Some("abc")
+        );
+    }
 
     #[test]
     fn only_build_settings_are_neutral() {
