@@ -455,6 +455,20 @@ expressions, so a comment in a file that was read evaluates again. Regions
 and sets per value remain for `PNIX_KEEP_VALUES=1` only, whose answers are not
 kept.
 
+What it costs, `nix path-info --derivation` of a NixOS host of a multi-host
+flake (medians of three edits, cold of four; nix-darwin laptop, loaded):
+
+| | plain Nix | before (`17c1424`) | no reuse (`0a03456`) | now |
+|---|---|---|---|---|
+| cold | 11.6 s | 10.7 s | 10.6 s | 9.9 s |
+| an edit to a file it does not read | 10.9 s | 2.3 s | 2.8 s | 0.13 s |
+| a comment in a file it reads | 11.1 s | 2.8 s | 3.7 s | 2.3 s |
+| an edit to a setting | 13.1 s | 3.1 s | 2.8 s | 2.0 s |
+
+On a small flake with one app a comment in `flake.nix` costs 0.5 s where it
+was 0.1 s; every other row is as fast or faster. Without sets per value there
+is less to do for each one.
+
 **Why no test saw it.** The edit oracle and the replays had one checkout, in
 which no content came twice, and compared no metadata. `nix run .#history`
 (`doc/harness.md`) is made of what they left out.
