@@ -126,7 +126,7 @@ index ba72b05..0a3d464 100644
  void RecoverableEvalError::anchor() {}
  
 diff --git a/src/libexpr/eval.cc b/src/libexpr/eval.cc
-index 0b7dc58..4458756 100644
+index 0b7dc58..cac5756 100644
 --- a/src/libexpr/eval.cc
 +++ b/src/libexpr/eval.cc
 @@ -1,4 +1,5 @@
@@ -266,7 +266,7 @@ index 0b7dc58..4458756 100644
  
  void ExprPath::eval(EvalState & state, Env & env, Value & v)
  {
-+    if (pnixForeign)
++    if (pnixForeign && !(pnixBase && state.pnixSameSource(pnixBase->view(), this->v.pathStrView())))
 +        state.pnixNamed(this->v.pathStrView(), nullptr, noPos);
      v = this->v;
  }
@@ -377,7 +377,15 @@ index 0b7dc58..4458756 100644
      } else {
          auto & resultStr = StringData::alloc(state.mem, sSize);
          auto * tmp = resultStr.data();
-@@ -2840,6 +2981,7 @@ SourcePath EvalState::coerceToPath(const PosIdx pos, Value & v, NixStringContext
+@@ -2752,6 +2893,7 @@ BackedStringView EvalState::coerceToString(
+         if (!canonicalizePath && !copyToStore) {
+             // FIXME: hack to preserve path literals that end in a
+             // slash, as in /foo/${x}.
++            pnixAllowPath(v.pathStrView());
+             return v.pathStrView();
+         }
+         return coercePathToString(*this, pos, v, context, copyToStore);
+@@ -2840,6 +2982,7 @@ SourcePath EvalState::coerceToPath(const PosIdx pos, Value & v, NixStringContext
      auto path = coerceToString(pos, v, context, errorCtx, false, false, true).toOwned();
      if (path == "" || path[0] != '/')
          error<EvalError>("string '%1%' doesn't represent an absolute path", path).withTrace(pos, errorCtx).debugThrow();
@@ -385,7 +393,7 @@ index 0b7dc58..4458756 100644
      return rootPath(CanonPath(path));
  }
  
-@@ -3161,12 +3303,17 @@ bool EvalState::eqValues(Value & v1, Value & v2, const PosIdx pos, std::string_v
+@@ -3161,12 +3304,17 @@ bool EvalState::eqValues(Value & v1, Value & v2, const PosIdx pos, std::string_v
          return v1.boolean() == v2.boolean();
  
      case nString:
@@ -440,7 +448,7 @@ index 493ef78..15ee377 100644
              setStorage(new Value::Failed{.ex = std::current_exception()});
              throw;
 diff --git a/src/libexpr/include/nix/expr/eval.hh b/src/libexpr/include/nix/expr/eval.hh
-index d0ab01f..e7f9569 100644
+index d0ab01f..1fccf2d 100644
 --- a/src/libexpr/include/nix/expr/eval.hh
 +++ b/src/libexpr/include/nix/expr/eval.hh
 @@ -145,6 +145,14 @@ struct PrimOp
@@ -458,7 +466,7 @@ index d0ab01f..e7f9569 100644
      /**
       * Validity check to be performed by functions that introduce primops,
       * such as RegisterPrimOp() and Value::mkPrimOp().
-@@ -407,6 +415,185 @@ public:
+@@ -407,6 +415,188 @@ public:
  
      const ref<PnixIdentities> pnixIdentities;
  
@@ -565,6 +573,9 @@ index d0ab01f..e7f9569 100644
 +    /** This request may read the sources in `context`. */
 +    void pnixAllow(const NixStringContext & context);
 +
++    /** The same for the source a path value is in, which becomes a string that only names it. */
++    void pnixAllowPath(std::string_view path);
++
 +    /** Whether two paths are in the same store path (or nothing is recorded). */
 +    bool pnixSameSource(std::string_view a, std::string_view b);
 +
@@ -644,7 +655,7 @@ index d0ab01f..e7f9569 100644
      SymbolTable symbols;
      PosTable positions;
  
-@@ -658,6 +845,15 @@ public:
+@@ -658,6 +848,15 @@ public:
  
      void resetFileCache();
  
@@ -660,7 +671,7 @@ index d0ab01f..e7f9569 100644
      /**
       * Look up a file in the search path.
       */
-@@ -1188,6 +1384,13 @@ public:
+@@ -1188,6 +1387,13 @@ public:
      struct EvalContext
      {
          std::shared_ptr<const Provenance> provenance;
@@ -675,15 +686,20 @@ index d0ab01f..e7f9569 100644
  
      /**
 diff --git a/src/libexpr/include/nix/expr/nixexpr.hh b/src/libexpr/include/nix/expr/nixexpr.hh
-index 09fd030..8849ed6 100644
+index 09fd030..3213b7e 100644
 --- a/src/libexpr/include/nix/expr/nixexpr.hh
 +++ b/src/libexpr/include/nix/expr/nixexpr.hh
-@@ -201,6 +201,8 @@ struct ExprString : Expr
+@@ -201,6 +201,13 @@ struct ExprString : Expr
  struct ExprPath : Expr
  {
      Value v;
-+    /** pnix: the path is not in the source of the file it is written in (EvalState::pnixNamed). */
++    /**
++     * pnix: the path may be in another source than the file it is written
++     * in (EvalState::pnixNamed): it is absolute, or it has `..` and
++     * `pnixBase` is the directory it starts from.
++     */
 +    bool pnixForeign = false;
++    const StringData * pnixBase = nullptr;
  
      /**
       * @param accessor Must outlive this `ExprPath`. Use
@@ -720,7 +736,7 @@ index 1563c4c..61d8b21 100644
  
      /* Wake up one worker per item, but only workers that are asleep
 diff --git a/src/libexpr/parser.y b/src/libexpr/parser.y
-index a2b151d..9658c26 100644
+index a2b151d..5a18397 100644
 --- a/src/libexpr/parser.y
 +++ b/src/libexpr/parser.y
 @@ -430,7 +430,9 @@ path_start
@@ -734,23 +750,26 @@ index a2b151d..9658c26 100644
      } else {
          /* check for short path literals */
          diagnose(state->settings.lintShortPathLiterals, [&](bool) -> std::optional<ParseError> {
-@@ -446,7 +448,10 @@ path_start
+@@ -446,7 +448,13 @@ path_start
          /* add back in the trailing '/' to the first segment */
          if (literal.size() > 1 && literal.back() == '/')
            path += '/';
 -        $$ = state->exprs.addPath(state->basePath.accessor, path);
 +        auto e = state->exprs.addPath(state->basePath.accessor, path);
 +        /* `..` can lead out of the file's source. */
-+        e->pnixForeign = path.size() < 2 || state->basePath.path.isRoot() || literal.find("..") != literal.npos;
++        if (literal.find("..") != literal.npos) {
++            e->pnixForeign = true;
++            e->pnixBase = &StringData::make(*state->exprs.alloc.resource(), state->basePath.path.abs());
++        }
 +        $$ = e;
      }
    }
    | HPATH {
 diff --git a/src/libexpr/paths.cc b/src/libexpr/paths.cc
-index 21a9dd4..16ecd6b 100644
+index 21a9dd4..3bac729 100644
 --- a/src/libexpr/paths.cc
 +++ b/src/libexpr/paths.cc
-@@ -2,9 +2,446 @@
+@@ -2,9 +2,458 @@
  #include "nix/expr/eval.hh"
  #include "nix/util/mounted-source-accessor.hh"
  #include "nix/fetchers/fetch-to-store.hh"
@@ -957,8 +976,20 @@ index 21a9dd4..16ecd6b 100644
 +    return !pnixReads->enabled || pnixSourceOf(*store, a) == pnixSourceOf(*store, b);
 +}
 +
++void EvalState::pnixAllowPath(std::string_view path)
++{
++    if (!pnixReads->enabled)
++        return;
++    if (auto source = pnixSourceOf(*store, path)) {
++        std::lock_guard lock(pnixReads->mutex);
++        pnixReads->allowed.insert(*source);
++    }
++}
++
 +void EvalState::pnixAllow(const NixStringContext & context)
 +{
++    if (!pnixReads->enabled || context.empty())
++        return;
 +    std::lock_guard lock(pnixReads->mutex);
 +    for (auto & c : context)
 +        if (auto o = std::get_if<NixStringContextElem::Opaque>(&c.raw))
@@ -1197,7 +1228,7 @@ index 21a9dd4..16ecd6b 100644
  SourcePath EvalState::rootPath(CanonPath path)
  {
      return {rootFS, std::move(path)};
-@@ -25,6 +462,11 @@ SourcePath EvalState::storePath(const StorePath & path)
+@@ -25,6 +474,11 @@ SourcePath EvalState::storePath(const StorePath & path)
  StorePath EvalState::devirtualize(const StorePath & path, StringMap * rewrites)
  {
      if (auto mount = storeFS->getMount(CanonPath(store->printStorePath(path)))) {
@@ -1209,7 +1240,7 @@ index 21a9dd4..16ecd6b 100644
          auto storePath = fetchToStore(
              fetchSettings,
              *store,
-@@ -99,7 +541,35 @@ StorePath EvalState::mountInput(
+@@ -99,7 +553,35 @@ StorePath EvalState::mountInput(
          return _narHash;
      };
  
@@ -1492,10 +1523,19 @@ index f7f81d3..ef33567 100644
      std::string res;
      // Loops one past last character to handle the case where 'from' contains an empty string.
 diff --git a/src/libexpr/primops/context.cc b/src/libexpr/primops/context.cc
-index 3410a4b..24fbfd5 100644
+index 3410a4b..5a3a5a9 100644
 --- a/src/libexpr/primops/context.cc
 +++ b/src/libexpr/primops/context.cc
-@@ -291,6 +291,7 @@ static void prim_appendContext(EvalState & state, const PosIdx pos, Value ** arg
+@@ -12,6 +12,8 @@ static void prim_unsafeDiscardStringContext(EvalState & state, const PosIdx pos,
+ 
+     auto s = state.coerceToString(
+         pos, *args[0], context, "while evaluating the argument passed to builtins.unsafeDiscardStringContext");
++    /* What is left names the same paths, which it may. */
++    state.pnixAllow(context);
+ 
+     for (auto & c : context)
+         if (auto * p = std::get_if<NixStringContextElem::Path>(&c.raw))
+@@ -291,6 +293,7 @@ static void prim_appendContext(EvalState & state, const PosIdx pos, Value ** arg
          const auto & name = state.symbols[i.name];
          if (!state.store->isStorePath(name))
              state.error<EvalError>("context key '%s' is not a store path", name).atPos(i.pos).debugThrow();
