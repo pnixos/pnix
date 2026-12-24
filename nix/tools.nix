@@ -35,9 +35,9 @@ let
   };
   pnix = nix.nix-cli.overrideAttrs (old: {
     pname = "pnix";
-    NIX_CFLAGS_COMPILE = "${
-      toString (old.NIX_CFLAGS_COMPILE or "")
-    } -DPNIX_EVALD_SERVER=\"${lib.getExe pnix-evald}\"";
+    # Without -DPNIX_EVALD_SERVER=<the evaluator>, no command asks one: a
+    # resident evaluator can read one checkout for another with the same
+    # content, and gives wrong answers then.
     meta = (old.meta or { }) // {
       mainProgram = "nix";
     };

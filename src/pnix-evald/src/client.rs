@@ -223,7 +223,13 @@ pub fn request(socket: &Path, line: &str) -> Result<String, String> {
 pub fn eval(installable: &str) -> Result<String, String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let cwd = cwd.to_string_lossy();
-    request(&socket_path(), &format!("eval\t{cwd}\t{installable}\n"))
+    // An evaluator of its own, which answers nothing else: a resident one can
+    // read one checkout for another with the same content.
+    let socket = own_socket_path().with_extension(format!("{}.sock", std::process::id()));
+    let answer = request(&socket, &format!("eval\t{cwd}\t{installable}\n"));
+    let _ = request(&socket, "quit\n");
+    let _ = std::fs::remove_file(socket.with_extension("log"));
+    answer
 }
 
 #[cfg(test)]
